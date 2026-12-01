@@ -39,6 +39,7 @@ export function MenuButton({ className, label, entries, disabled, title, onOpen,
                 setOpen((o) => !o);
               }}
               onKeyDown={(e) => {
+                if (e.defaultPrevented) return;
                 if (e.key === "Enter" || e.key === " " || e.key === "ArrowDown") {
                   e.preventDefault();
                   onOpen?.();

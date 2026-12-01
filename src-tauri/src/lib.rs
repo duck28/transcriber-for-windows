@@ -2,9 +2,12 @@
 //! on the Mac; this backend captures audio, runs Whisper, talks to yt-dlp and writes files.
 
 mod audio;
+mod ai;
+mod diarization;
 mod file;
 mod library;
 mod live;
+mod updater;
 mod whisper;
 mod youtube;
 
@@ -30,14 +33,17 @@ type Result<T> = std::result::Result<T, String>;
 // MARK: - Whisper
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct WhisperStatus {
     downloaded: bool,
     loaded: bool,
+    gpu_supported: bool,
 }
 
 #[tauri::command]
-fn whisper_status(source: whisper::ModelSource, state: State<AppState>) -> WhisperStatus {
-    WhisperStatus { downloaded: whisper::is_downloaded(&source), loaded: state.engine.is_loaded(&source) }
+fn whisper_status(source: whisper::ModelSource, acceleration: whisper::Acceleration, state: State<AppState>) -> WhisperStatus {
+    WhisperStatus { downloaded: whisper::is_downloaded(&source), loaded: state.engine.is_loaded(&source, acceleration),
+        gpu_supported: cfg!(feature = "vulkan") }
 }
 
 #[tauri::command]
@@ -50,7 +56,7 @@ fn models_folder() -> String {
 /// Downloads (first time only) and loads the model. Emits `whisper-progress` with the download
 /// progress (0...1), then null while the model is being loaded.
 #[tauri::command]
-async fn prepare_whisper(source: whisper::ModelSource, app: AppHandle, state: State<'_, AppState>) -> Result<()> {
+async fn prepare_whisper(source: whisper::ModelSource, acceleration: whisper::Acceleration, app: AppHandle, state: State<'_, AppState>) -> Result<()> {
     if !whisper::is_downloaded(&source) {
         let progress_app = app.clone();
         whisper::download(&source, state.cancelled.clone(), move |p| {
@@ -58,22 +64,22 @@ async fn prepare_whisper(source: whisper::ModelSource, app: AppHandle, state: St
         }).await?;
     }
     let _ = app.emit("whisper-progress", None::<f64>);
-    load(&state, source).await
+    load(&state, source, acceleration).await
 }
 
 /// Loads an already downloaded model in the background, so Start doesn't have to wait for it.
 #[tauri::command]
-async fn preload_whisper(source: whisper::ModelSource, state: State<'_, AppState>) -> Result<()> {
+async fn preload_whisper(source: whisper::ModelSource, acceleration: whisper::Acceleration, state: State<'_, AppState>) -> Result<()> {
     if !whisper::is_downloaded(&source) {
         return Ok(());
     }
-    load(&state, source).await
+    load(&state, source, acceleration).await
 }
 
-async fn load(state: &AppState, source: whisper::ModelSource) -> Result<()> {
+async fn load(state: &AppState, source: whisper::ModelSource, acceleration: whisper::Acceleration) -> Result<()> {
     let _guard = state.load_lock.lock().await;
     let engine = state.engine.clone();
-    tauri::async_runtime::spawn_blocking(move || engine.load(&source)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || engine.load(&source, acceleration)).await.map_err(|e| e.to_string())?
 }
 
 // MARK: - Live transcription
@@ -376,6 +382,7 @@ async fn youtube_download_audio(tool: youtube::Tool, video: String, folder: Stri
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(ai::AIState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -402,6 +409,9 @@ pub fn run() {
             list_folder, list_subfolders, create_folder, rename_entry, move_entry, rename_transcript, delete_entry,
             plan_sidebar, set_window_frame, set_sidebar_min_size,
             find_ytdlp, ytdlp_install_command, youtube_captions, youtube_download_audio,
+            ai::ai_request, ai::ai_cancel_request, ai::ai_library_documents,
+            diarization::diarize_audio, diarization::cancel_diarization,
+            updater::check_for_updates,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Transcriber");

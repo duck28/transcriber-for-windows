@@ -3,7 +3,6 @@
 
 import { useSyncExternalStore } from "react";
 import { backend, type InputDevice, type ModelSource, type Passage, type YTDLPTool } from "./backend";
-import { appWindow } from "./appWindow";
 import type { Library } from "./library";
 import {
   availableLocales, displayName, preferredLocale, usesSwissSpelling, whisperLanguageCode,
@@ -76,6 +75,8 @@ const isCancellation = (error: unknown) => error === "cancelled" || String(error
 export class TranscriptionModel {
   // MARK: Transcript
   segments: TranscriptSegment[] = [];
+  /** Changes only when the user begins a new transcript, including a new import. */
+  transcriptID = 0;
   partialText = "";
   title = "";
   /** Set when the user named the transcript, so imports don't replace the name. */
@@ -100,6 +101,7 @@ export class TranscriptionModel {
   // MARK: Imports
   activity: Activity | null = null;
   showYouTubeImport = false;
+  showSettings = false;
   private importCancelled = false;
 
   errorMessage: string | null = null;
@@ -112,6 +114,7 @@ export class TranscriptionModel {
   // MARK: Whisper
   /** Whether the selected Whisper model is on this PC. */
   isWhisperModelDownloaded = false;
+  gpuSupported = false;
 
   // MARK: yt-dlp
   /** The yt-dlp imports use; null if none was found (or while `isCheckingYTDLP` on first launch). */
@@ -192,6 +195,7 @@ export class TranscriptionModel {
   /** What Settings shows; sent whenever it changes. */
   private broadcastStatus() {
     const status: ModelStatus = {
+      gpuSupported: this.gpuSupported,
       isIdle: this.isIdle,
       isWhisperModelDownloaded: this.isWhisperModelDownloaded,
       hasWhisperModelSource: this.whisperModelSource !== null,
@@ -221,7 +225,7 @@ export class TranscriptionModel {
       case "ytDLPPath": this.refreshYTDLP(600); break;
       case "subtitleStyle": this.rebuildSubtitles(); break;
       case "appearance": applyAppearance(value as Settings["appearance"]); break;
-      case "whisperModel": case "whisperCustomRepo": case "whisperCustomFile": this.refreshWhisperModel(); break;
+      case "whisperModel": case "whisperCustomRepo": case "whisperCustomFile": case "acceleration": this.refreshWhisperModel(); break;
     }
     this.changed();
   }
@@ -276,7 +280,8 @@ export class TranscriptionModel {
 
   private get recognitionOptions() {
     const id = this.settings.localeIdentifier;
-    const parameters = this.settings.expertOptions ? this.settings.whisperParameters : DEFAULT_WHISPER_PARAMETERS;
+    const parameters = { ...(this.settings.expertOptions ? this.settings.whisperParameters : DEFAULT_WHISPER_PARAMETERS),
+      glossary: this.settings.recognitionGlossary };
     return { language: whisperLanguageCode(id), parameters, swissSpelling: usesSwissSpelling(id) };
   }
 
@@ -297,17 +302,19 @@ export class TranscriptionModel {
 
   refreshWhisperModel() {
     const source = this.whisperModelSource;
+    const acceleration = this.settings.acceleration;
     if (!source) {
       this.isWhisperModelDownloaded = false;
       this.changed();
       return;
     }
-    void backend.whisperStatus(source).then(({ downloaded }) => {
-      if (JSON.stringify(source) !== JSON.stringify(this.whisperModelSource)) return;
+    void backend.whisperStatus(source, acceleration).then(({ downloaded, gpuSupported }) => {
+      if (JSON.stringify(source) !== JSON.stringify(this.whisperModelSource) || acceleration !== this.settings.acceleration) return;
       this.isWhisperModelDownloaded = downloaded;
+      this.gpuSupported = gpuSupported;
       this.changed();
       // Load the model in the background so Start doesn't have to wait for it.
-      if (downloaded) void backend.preloadWhisper(source).catch(() => {});
+      if (downloaded) void backend.preloadWhisper(source, acceleration).catch(() => {});
     });
   }
 
@@ -325,7 +332,8 @@ export class TranscriptionModel {
   private async prepareWhisper() {
     const source = this.whisperModelSource;
     if (!source) throw "Choose a Whisper model in Settings › Speech Recognition.";
-    const status = await backend.whisperStatus(source);
+    const acceleration = this.settings.acceleration;
+    const status = await backend.whisperStatus(source, acceleration);
     if (status.loaded) return;
     const previous = this.activity;
     this.activity = status.downloaded
@@ -342,7 +350,7 @@ export class TranscriptionModel {
       this.changed();
     });
     try {
-      await backend.prepareWhisper(source);
+      await backend.prepareWhisper(source, acceleration);
     } finally {
       unlisten();
       this.activity = previous;
@@ -465,6 +473,7 @@ export class TranscriptionModel {
   /** Clears the transcript (asking first if it isn't saved). The saved file is kept. */
   newTranscript = async (): Promise<boolean> => {
     if (!this.isIdle || !(await this.confirmUnsavedChanges())) return false;
+    this.transcriptID++;
     this.segments = [];
     this.narrationWords = [];
     this.subtitleCues = [];
@@ -993,7 +1002,8 @@ export class TranscriptionModel {
     this.changed();
   };
 
-  openSettings = () => void appWindow.openSettings();
+  openSettings = () => { this.showSettings = true; this.changed(); };
+  closeSettings = () => { this.showSettings = false; this.changed(); };
 }
 
 export const model = new TranscriptionModel();

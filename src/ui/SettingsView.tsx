@@ -1,73 +1,66 @@
 import { ChevronsUpDown } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { appWindow } from "../model/appWindow";
 import { backend } from "../model/backend";
+import { useModel } from "../model/TranscriptionModel";
 import {
-  APPEARANCES, applyAppearance, DEFAULT_WHISPER_PARAMETERS, DEFAULT_WHISPER_REPO, loadSettings, storeSetting,
-  WHISPER_MODELS, type ModelStatus, type Settings, type WhisperParameters,
+  APPEARANCES, DEFAULT_WHISPER_PARAMETERS, DEFAULT_WHISPER_REPO,
+  WHISPER_MODELS, type Settings, type WhisperParameters,
 } from "../model/settings";
 import { FRAME_RATES, SUBTITLE_STYLES } from "../model/subtitles";
 import { item, MenuButton } from "./Menu";
 import { YTDLPStatus } from "./Pieces";
-import { TitleBar } from "./TitleBar";
+import { UpdateSettings } from "./Updates";
 
-/**
- * Settings, in their own window like on the Mac. Preferences are shared with the main window through storage;
- * the main window reports its state (`model-status`) and does what needs it (`model-action`).
- */
+/** Settings live in the main window and share the observable transcription model. */
 export function SettingsView() {
-  const [settings, setSettings] = useState<Settings>(loadSettings);
-  const [status, setStatus] = useState<ModelStatus | null>(null);
+  const model = useModel();
+  const { settings } = model;
   const root = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    applyAppearance(settings.appearance);
-    const unlisteners = [
-      backend.listen<ModelStatus>("model-status", setStatus),
-      backend.listen<{ key: keyof Settings; value: never }>("settings-changed", ({ key, value }) =>
-        setSettings((s) => {
-          if (key === "appearance") applyAppearance(value);
-          return { ...s, [key]: value };
-        })),
-    ];
-    void backend.broadcast("settings-opened");
-    return () => unlisteners.forEach((u) => void u.then((f) => f()));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // The window fits its content, like a SwiftUI Settings window.
   useLayoutEffect(() => {
-    const element = root.current!;
-    const observer = new ResizeObserver(() => appWindow.setHeight(element.scrollHeight));
-    observer.observe(element);
-    return () => observer.disconnect();
+    const previous = document.activeElement;
+    root.current?.focus({ preventScroll: true });
+    return () => { if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true }); };
   }, []);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" || (e.ctrlKey && e.key.toLowerCase() === "w")) appWindow.close();
+    const onKey = (event: KeyboardEvent) => {
+      // Menus handle their keys during capture. Their Escape must not also close Settings.
+      if (event.defaultPrevented) return;
+      const menuOpen = document.querySelector('[role="menu"]') !== null;
+      if ((event.key === "Escape" && !menuOpen) || (event.ctrlKey && event.key.toLowerCase() === "w")) {
+        event.preventDefault(); model.closeSettings(); return;
+      }
+      if (menuOpen || event.key !== "Tab") return;
+      const fields = Array.from(root.current!.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary'))
+        .filter((element) => element.getClientRects().length > 0);
+      const first = fields[0], last = fields.at(-1);
+      const outside = !root.current!.contains(document.activeElement);
+      if (event.shiftKey && (outside || document.activeElement === first || document.activeElement === root.current)) {
+        event.preventDefault(); last?.focus();
+      } else if (!event.shiftKey && (outside || document.activeElement === last)) {
+        event.preventDefault(); first?.focus();
+      }
     };
+    // Keep dismissal working if a focused control becomes disabled while a model loads.
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, []);
+  }, [model]);
 
-  const set = <K extends keyof Settings>(key: K, value: Settings[K]) => {
-    setSettings((s) => ({ ...s, [key]: value }));
-    storeSetting(key, value);
-    if (key === "appearance") applyAppearance(value as Settings["appearance"]);
-  };
+  const set = <K extends keyof Settings>(key: K, value: Settings[K]) => model.set(key, value);
   const setParameter = <K extends keyof WhisperParameters>(key: K, value: WhisperParameters[K]) =>
     set("whisperParameters", { ...settings.whisperParameters, [key]: value });
   const parameters = settings.whisperParameters;
 
-  const isIdle = status?.isIdle ?? true;
-  const saveFolder = settings.saveFolder || status?.defaultSaveFolder || "";
+  const isIdle = model.isIdle;
+  const saveFolder = model.saveFolder;
   const whisperModel = WHISPER_MODELS.find((m) => m.id === settings.whisperModel) ?? WHISPER_MODELS[0];
 
   return (
-    <div className="window settings" ref={root} style={{ height: "auto" }}>
-      <TitleBar title="Settings" resizable={false} />
-      <div className="form">
+    <div className="scrim settings-scrim" onMouseDown={(event) => { if (event.target === event.currentTarget) model.closeSettings(); }}>
+      <section className="sheet settings-sheet" ref={root} role="dialog" aria-modal="true" aria-labelledby="settings-title" tabIndex={-1}>
+      <header className="settings-header"><h2 id="settings-title">Settings</h2><button className="glass-button" onClick={model.closeSettings}>Done</button></header>
+      <div className="form settings-body">
         <div className="form-box">
           <Row label="Appearance">
             <Segmented value={settings.appearance} options={APPEARANCES} onChange={(v) => set("appearance", v)} />
@@ -75,6 +68,10 @@ export function SettingsView() {
         </div>
 
         <Section title="Speech Recognition" disabled={!isIdle}>
+          <Row label="Transcription processor">
+            <Segmented value={settings.acceleration} options={[{ id: "auto", title: "GPU when available" }, { id: "cpu", title: "CPU" }]} onChange={(v) => set("acceleration", v)} />
+          </Row>
+          <Footnote>{model.gpuSupported ? "This build supports Vulkan GPU acceleration (Intel, AMD, NVIDIA). GPU mode falls back to the CPU if initialization fails. Changing processors reloads the model." : "This is a CPU-only build. Install the GPU variant to enable Vulkan acceleration."}</Footnote>
           <Row label="Whisper model">
             <PopUp value={whisperModel.title} entries={WHISPER_MODELS.map((m) => ({
               title: m.title, checked: m.id === settings.whisperModel, action: () => set("whisperModel", m.id),
@@ -93,10 +90,10 @@ export function SettingsView() {
             </>
           )}
           <Row label="Status">
-            <span className="secondary">{status?.isWhisperModelDownloaded ? "On this PC" : "Not downloaded"}</span>
-            {status && !status.isWhisperModelDownloaded && (
-              <button className="plain-button" disabled={!isIdle || !status.hasWhisperModelSource}
-                      onClick={() => void backend.broadcast("model-action", "downloadWhisperModel")}>Download</button>
+            <span className="secondary">{model.isWhisperModelDownloaded ? "On this PC" : "Not downloaded"}</span>
+            {!model.isWhisperModelDownloaded && (
+              <button className="plain-button" disabled={!isIdle || !model.whisperModelSource}
+                      onClick={model.downloadWhisperModel}>Download</button>
             )}
             <button className="plain-button" onClick={async () => backend.openPath(await backend.modelsFolder())}>
               Show in Explorer
@@ -107,6 +104,18 @@ export function SettingsView() {
             Swiss spelling when German (Switzerland) is selected). The model is downloaded once. “Fast” is about twice as
             quick as full precision with nearly the same accuracy.
           </Footnote>
+          <Row label="Personal glossary">
+            <TextField value={settings.recognitionGlossary} placeholder="Names, projects, technical terms…" disabled={!isIdle}
+                       onChange={(v) => set("recognitionGlossary", v)} />
+          </Row>
+          <Footnote>Names and specialist terms guide recognition for the next recording or import. They are hints, so review their spelling in the transcript.</Footnote>
+        </Section>
+
+        <Section title="Local AI">
+          <Row label="Ollama server"><TextField value={settings.ollamaEndpoint} placeholder="http://127.0.0.1:11434" onChange={(v) => set("ollamaEndpoint", v)} /></Row>
+          <Row label="Chat model"><TextField value={settings.ollamaModel} placeholder="Downloaded Ollama model name" onChange={(v) => set("ollamaModel", v)} /></Row>
+          <Row label="Embedding model"><TextField value={settings.ollamaEmbeddingModel} placeholder="For searching saved transcripts" onChange={(v) => set("ollamaEmbeddingModel", v)} /></Row>
+          <Footnote>Use the Local AI button in the main window for meeting notes, questions, cleanup, translation, and speaker labels. Install Ollama and download models once; processing uses local models on this computer.</Footnote>
         </Section>
 
         <Section title="Expert Options">
@@ -218,11 +227,13 @@ export function SettingsView() {
             <TextField value={settings.ytDLPPath} placeholder="Find automatically" onChange={(v) => set("ytDLPPath", v)} />
           </Row>
           <div className="form-row stacked">
-            <YTDLPStatus tool={status?.ytDLP ?? null} isChecking={status?.isCheckingYTDLP ?? true}
-                         installCommand={status?.ytDLPInstallCommand ?? "winget install yt-dlp.yt-dlp"} />
+            <YTDLPStatus tool={model.ytDLP} isChecking={model.isCheckingYTDLP}
+                         installCommand={model.ytDLPInstallCommand} />
           </div>
         </Section>
+        <UpdateSettings />
       </div>
+      </section>
     </div>
   );
 }
@@ -231,7 +242,7 @@ function Section({ title, children, disabled }: { title: string; children: React
   return (
     <section className={`form-section${disabled ? " disabled-section" : ""}`}>
       <h3>{title}</h3>
-      <div className="form-box">{children}</div>
+      <fieldset className="form-box" disabled={disabled}>{children}</fieldset>
     </section>
   );
 }

@@ -37,6 +37,8 @@ pub struct Recognition {
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Parameters {
+    /// Names and domain vocabulary supplied by the user; applied to every decoding pass.
+    pub glossary: String,
     /// 1 decodes greedily, like the Mac app; more searches that many candidates.
     pub beam_size: i32,
     pub temperature: f32,
@@ -66,6 +68,7 @@ pub struct Parameters {
 impl Default for Parameters {
     fn default() -> Self {
         Parameters {
+            glossary: String::new(),
             beam_size: 1,
             temperature: 0.0,
             temperature_increment: 0.2,
@@ -96,9 +99,17 @@ pub struct Options<'a> {
     pub should_stop: Option<ShouldStop>,
 }
 
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Acceleration {
+    #[default]
+    Auto,
+    Cpu,
+}
+
 #[derive(Default)]
 pub struct Engine {
-    loaded: Mutex<Option<(ModelSource, Arc<WhisperContext>)>>,
+    loaded: Mutex<Option<(ModelSource, Acceleration, Arc<WhisperContext>)>>,
 }
 
 /// %APPDATA%\Transcriber\Whisper
@@ -116,23 +127,30 @@ pub fn is_downloaded(source: &ModelSource) -> bool {
 }
 
 impl Engine {
-    pub fn is_loaded(&self, source: &ModelSource) -> bool {
-        self.loaded.lock().unwrap().as_ref().map(|(s, _)| s == source).unwrap_or(false)
+    pub fn is_loaded(&self, source: &ModelSource, acceleration: Acceleration) -> bool {
+        self.loaded.lock().unwrap().as_ref().map(|(s, mode, _)| s == source && *mode == acceleration).unwrap_or(false)
     }
 
     pub fn context(&self) -> Option<Arc<WhisperContext>> {
-        self.loaded.lock().unwrap().as_ref().map(|(_, c)| c.clone())
+        self.loaded.lock().unwrap().as_ref().map(|(_, _, c)| c.clone())
     }
 
     /// Loads a downloaded model (blocking; run it off the main thread).
-    pub fn load(&self, source: &ModelSource) -> Result<(), String> {
-        if self.is_loaded(source) {
+    pub fn load(&self, source: &ModelSource, acceleration: Acceleration) -> Result<(), String> {
+        if self.is_loaded(source, acceleration) {
             return Ok(());
         }
         let path = local_path(source);
         let mut parameters = WhisperContextParameters::default();
-        parameters.use_gpu(true);
-        let context = WhisperContext::new_with_params(&path, parameters)
+        let use_gpu = cfg!(feature = "vulkan") && acceleration == Acceleration::Auto;
+        parameters.use_gpu(use_gpu);
+        let context = WhisperContext::new_with_params(&path, parameters).or_else(|error| {
+            // A GPU driver or a large model can fail to initialize. The same model still works on the CPU.
+            if !use_gpu { return Err(error); }
+            let mut cpu = WhisperContextParameters::default();
+            cpu.use_gpu(false);
+            WhisperContext::new_with_params(&path, cpu)
+        })
             .map_err(|e| format!("The Whisper model couldn't be loaded ({e}). Try downloading it again."))?;
         let context = Arc::new(context);
         // The first recognition after loading is slower; get it out of the way now.
@@ -141,7 +159,7 @@ impl Engine {
             preview: true, should_stop: None,
         });
         // Only one model stays in memory.
-        *self.loaded.lock().unwrap() = Some((source.clone(), context));
+        *self.loaded.lock().unwrap() = Some((source.clone(), acceleration, context));
         Ok(())
     }
 }
@@ -212,6 +230,11 @@ pub fn transcribe(context: &WhisperContext, samples: &[f32], options: &Options) 
     params.set_detect_language(options.language.is_none());
     params.set_translate(false);
     params.set_no_context(true);
+    if !p.glossary.trim().is_empty() {
+        // Keep the prompt small: Whisper's context is shared with generated speech tokens.
+        let prompt: String = p.glossary.chars().filter(|c| *c != '\0').take(1200).collect();
+        params.set_initial_prompt(&prompt);
+    }
     params.set_temperature(p.temperature);
     params.set_temperature_inc(p.temperature_increment);
     params.set_entropy_thold(p.entropy_threshold);

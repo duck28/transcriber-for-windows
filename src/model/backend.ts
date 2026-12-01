@@ -1,7 +1,7 @@
 // The Rust backend (src-tauri), and window/dialog/clipboard helpers. Opened in a plain browser (npm run dev
 // without Tauri), it falls back to a simulation so the interface can be previewed and tested.
 
-import type { WhisperParameters } from "./settings";
+import type { Acceleration, WhisperParameters } from "./settings";
 import type { AudioInfo } from "./subtitles";
 import type { TimedWord } from "./subtitles";
 
@@ -51,11 +51,11 @@ export interface FileDialogFilter {
 type Unlisten = () => void;
 
 export interface Backend {
-  whisperStatus(source: ModelSource): Promise<{ downloaded: boolean; loaded: boolean }>;
+  whisperStatus(source: ModelSource, acceleration: Acceleration): Promise<{ downloaded: boolean; loaded: boolean; gpuSupported: boolean }>;
   modelsFolder(): Promise<string>;
   /** Emits `whisper-progress` (0...1, then null while loading). */
-  prepareWhisper(source: ModelSource): Promise<void>;
-  preloadWhisper(source: ModelSource): Promise<void>;
+  prepareWhisper(source: ModelSource, acceleration: Acceleration): Promise<void>;
+  preloadWhisper(source: ModelSource, acceleration: Acceleration): Promise<void>;
   listInputDevices(): Promise<InputDevice[]>;
   /** Emits `live-partial`, `live-final` and `live-level`. */
   startLive(options: { source: string; language: string | null; parameters: WhisperParameters; swissSpelling: boolean;
@@ -126,10 +126,10 @@ async function makeTauriBackend(): Promise<Backend> {
   const clipboard = await import("@tauri-apps/plugin-clipboard-manager");
 
   return {
-    whisperStatus: (source) => invoke("whisper_status", { source }),
+    whisperStatus: (source, acceleration) => invoke("whisper_status", { source, acceleration }),
     modelsFolder: () => invoke("models_folder"),
-    prepareWhisper: (source) => invoke("prepare_whisper", { source }),
-    preloadWhisper: (source) => invoke("preload_whisper", { source }),
+    prepareWhisper: (source, acceleration) => invoke("prepare_whisper", { source, acceleration }),
+    preloadWhisper: (source, acceleration) => invoke("preload_whisper", { source, acceleration }),
     listInputDevices: () => invoke("list_input_devices"),
     startLive: (options) => invoke("start_live", { options }),
     stopLive: () => invoke("stop_live"),
@@ -223,7 +223,7 @@ function makePreviewBackend(): Backend {
   };
 
   return {
-    whisperStatus: async (source) => ({ downloaded: downloaded.has(`${source.repo}/${source.file}`), loaded: false }),
+    whisperStatus: async (source) => ({ downloaded: downloaded.has(`${source.repo}/${source.file}`), loaded: false, gpuSupported: true }),
     modelsFolder: async () => "C:\\Users\\You\\AppData\\Roaming\\Transcriber\\Whisper",
     prepareWhisper: async (source) => {
       const key = `${source.repo}/${source.file}`;

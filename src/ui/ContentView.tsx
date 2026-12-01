@@ -1,7 +1,7 @@
 import {
   ArrowDown, AudioLines, AudioWaveform, Captions, ChevronDown, CircleArrowDown, Copy, FileDown, Folder, Globe,
   ListChecks, Mic, MicOff, MicVocal, PanelLeft, Plus, Settings, Share, SquareArrowDown, SquarePen, SquarePlay,
-  TriangleAlert, Volume2, VolumeX,
+  Sparkles, TriangleAlert, Volume2, VolumeX,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { backend, isTauri } from "../model/backend";
@@ -13,16 +13,19 @@ import { ActivityCard, AlertView, NoticeCard, RecordButton, SegmentRow, Waveform
 import { Sidebar } from "./Sidebar";
 import { TitleBar } from "./TitleBar";
 import { YouTubeImportSheet } from "./YouTubeImportSheet";
+import { LocalAISheet } from "./LocalAISheet";
+import { UpdateNotice } from "./Updates";
+import { SettingsView } from "./SettingsView";
 
 export function ContentView() {
   const model = useModel();
   const [isDropTargeted, setDropTargeted] = useState(false);
+  const [showsAI, setShowsAI] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
   const windowElement = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   /** Whether new text scrolls into view: only while the transcript is scrolled to the end. */
   const followsNewText = useRef(true);
-  const lastScrollTop = useRef(0);
   const [isScrolledBack, setScrolledBack] = useState(false);
   const showsEmptyState = model.segments.length === 0 && model.partialText === "";
   const { showsSidebar } = model.settings;
@@ -34,29 +37,38 @@ export function ContentView() {
 
   // Keep the newest text in view, unless the user scrolled back to read.
   useLayoutEffect(() => {
+    followsNewText.current = true;
+    setScrolledBack(false);
+  }, [model.transcriptID]);
+
+  useLayoutEffect(() => {
     const element = scroller.current;
-    if (model.segments.length === 0) {
-      followsNewText.current = true;
-      setScrolledBack(false);
-    }
-    if (element && followsNewText.current) element.scrollTo({ top: element.scrollHeight, behavior: "smooth" });
-  }, [model.segments.length, model.partialText]);
+    // An animated scroll can still be running when the user tries to scroll up.
+    // Updating before paint keeps following immediate and lets user input take over.
+    if (element && followsNewText.current) element.scrollTo({ top: element.scrollHeight, behavior: "instant" });
+  }, [model.transcriptID, model.segments.length, model.partialText]);
 
   const onScroll = () => {
+    // Whisper briefly clears the first preview before publishing its final text.
+    // That layout change must not cancel the reader's decision to pause following.
+    if (showsEmptyState) return;
     const element = scroller.current!;
-    const atEnd = element.scrollHeight - element.scrollTop - element.clientHeight < 4;
-    // Scrolling into view only ever moves down, so moving up is the user scrolling back.
-    // (Removing the preview line can pull the view up too, but then it's still at the end.)
-    if (atEnd) followsNewText.current = true;
-    else if (element.scrollTop < lastScrollTop.current - 1) followsNewText.current = false;
-    lastScrollTop.current = element.scrollTop;
-    setScrolledBack(!followsNewText.current);
+    const atEnd = element.scrollHeight - element.scrollTop - element.clientHeight <= 1;
+    followsNewText.current = atEnd;
+    setScrolledBack(!atEnd);
+  };
+
+  const pauseFollowing = () => {
+    const element = scroller.current;
+    if (!element || element.scrollHeight <= element.clientHeight) return;
+    followsNewText.current = false;
+    setScrolledBack(true);
   };
 
   const jumpToLatest = () => {
     followsNewText.current = true;
     setScrolledBack(false);
-    scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "smooth" });
+    scroller.current?.scrollTo({ top: scroller.current.scrollHeight, behavior: "instant" });
   };
 
   return (
@@ -72,20 +84,27 @@ export function ContentView() {
                     placeholder: model.segments.length === 0 ? "Name the next transcript" : "Transcript name",
                     onRename: model.renameTranscript,
                   }}>
-          <Toolbar model={model} />
+          <Toolbar model={model} onOpenAI={() => setShowsAI(true)} />
         </TitleBar>
 
-        <div ref={scroller} className="transcript" onScroll={onScroll}>
+        <div ref={scroller} className="transcript" onScroll={onScroll} tabIndex={0} aria-label="Transcript"
+             onWheel={(event) => { if (event.deltaY < 0) pauseFollowing(); }}
+             onKeyDown={(event) => {
+               if (["ArrowUp", "PageUp", "Home"].includes(event.key) || (event.key === " " && event.shiftKey)) {
+                 pauseFollowing();
+               }
+             }}>
           <div className="rows">
             {model.segments.map((segment) => (
-              <SegmentRow key={segment.id} timestamp={model.timestamp(segment)} text={segment.text} />
+              <SegmentRow key={segment.id} id={`segment-${segment.id}`} timestamp={model.timestamp(segment)} text={segment.text} />
             ))}
             {model.partialText !== "" && <SegmentRow timestamp={null} text={model.partialText} />}
           </div>
         </div>
         {showsEmptyState && <EmptyState model={model} />}
-        {isScrolledBack && (model.isRunning || model.activity) && (
-          <button className="jump-to-latest glass-button small" onClick={jumpToLatest}>
+        {isScrolledBack && !showsEmptyState && (
+          <button className="jump-to-latest glass-button small" onClick={jumpToLatest}
+                  aria-label="Jump to latest text" title="Jump to the latest text and resume automatic scrolling">
             <ArrowDown size={12} />Latest
           </button>
         )}
@@ -100,6 +119,14 @@ export function ContentView() {
         </div>
       )}
       {model.showYouTubeImport && <YouTubeImportSheet />}
+      {model.showSettings && <SettingsView />}
+      <LocalAISheet open={showsAI} onClose={() => setShowsAI(false)} onSource={(source) => {
+        if (source.path) { void backend.openPath(source.path).catch(() => {}); return; }
+        followsNewText.current = false;
+        setScrolledBack(true);
+        setShowsAI(false);
+        requestAnimationFrame(() => document.getElementById(`segment-${source.segmentId}`)?.scrollIntoView({ block: "center", behavior: "instant" }));
+      }} />
       {model.dialog && <AlertView dialog={model.dialog} />}
     </div>
   );
@@ -186,7 +213,7 @@ function SidebarToggle({ model }: { model: TranscriptionModel }) {
   );
 }
 
-function Toolbar({ model }: { model: TranscriptionModel }) {
+function Toolbar({ model, onOpenAI }: { model: TranscriptionModel; onOpenAI: () => void }) {
   const { narratorMode } = model.settings;
   return (
     <>
@@ -234,6 +261,9 @@ function Toolbar({ model }: { model: TranscriptionModel }) {
         </button>
       </div>
       <div className="toolbar-group glass">
+        <button className="toolbar-button" aria-label="Local AI" title="Meeting notes, questions, translation, and speakers" onClick={onOpenAI}>
+          <Sparkles size={15} />
+        </button>
         <button className="toolbar-button" aria-label="Settings" title="Settings (Ctrl+,)" onClick={model.openSettings}>
           <Settings size={15} />
         </button>
@@ -298,9 +328,9 @@ function Notices({ model }: { model: TranscriptionModel }) {
       : "No audio received. Play something on your PC, and check that sound isn't muted.";
     notice = <NoticeCard text={hint} icon={<VolumeX size={18} />} tint="var(--orange)" />;
   }
-  if (!model.activity && !notice) return null;
   return (
     <div className="notices">
+      <UpdateNotice />
       {model.activity && <ActivityCard activity={model.activity} onCancel={model.cancelImport} />}
       {notice}
     </div>
@@ -418,7 +448,7 @@ function useElapsed(start: number | null) {
 function useKeyboardShortcuts(model: TranscriptionModel) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!e.ctrlKey || e.altKey || model.dialog || model.showYouTubeImport) return;
+      if (!e.ctrlKey || e.altKey || model.dialog || model.showYouTubeImport || model.showSettings) return;
       const key = e.key.toLowerCase();
       const run = (action: () => void) => {
         e.preventDefault();

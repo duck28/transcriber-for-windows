@@ -42,14 +42,15 @@ export function NameField({ value, placeholder, className, selectStem = false, o
   );
 }
 
-export function SegmentRow({ timestamp, text }: {
+export function SegmentRow({ timestamp, text, id }: {
+  id?: string;
   /** null for the text that is still being recognized. */
   timestamp: string | null;
   text: string;
 }) {
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   return (
-    <div className={`row${timestamp === null ? " partial" : ""}`}
+    <div id={id} className={`row${timestamp === null ? " partial" : ""}`}
          onContextMenu={(e) => {
            e.preventDefault();
            setMenu({ x: e.clientX, y: e.clientY });

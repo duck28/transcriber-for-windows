@@ -1,10 +1,11 @@
 // Preferences, kept in localStorage under the same keys the Mac app uses in UserDefaults.
-// The main and Settings windows share them; a change in one is announced to the other with `settings-changed`.
+// Settings and the main view share one model; `settings-changed` also synchronizes browser preview instances.
 
 import { backend } from "./backend";
 import type { SubtitleStyle, VideoFrameRate } from "./subtitles";
 
 export type Appearance = "system" | "light" | "dark";
+export type Acceleration = "auto" | "cpu";
 
 export const APPEARANCES: { id: Appearance; title: string }[] = [
   { id: "system", title: "System" },
@@ -27,6 +28,8 @@ export const WHISPER_MODELS: { id: WhisperModel; file: string; title: string }[]
 
 /** Whisper decoding and live-phrase parameters (Settings › Expert Options). */
 export interface WhisperParameters {
+  /** Recognition vocabulary, injected from the separate glossary preference. */
+  glossary?: string;
   /** 1 decodes greedily, like the Mac app; more searches that many candidates. */
   beamSize: number;
   temperature: number;
@@ -85,6 +88,15 @@ export interface Settings {
   /** Whether `whisperParameters` apply; otherwise the defaults do. */
   expertOptions: boolean;
   whisperParameters: WhisperParameters;
+  acceleration: Acceleration;
+  ollamaEndpoint: string;
+  ollamaModel: string;
+  ollamaEmbeddingModel: string;
+  aiTranslationLanguage: string;
+  recognitionGlossary: string;
+  diarizationPython: string;
+  diarizationModelFolder: string;
+  diarizationSpeakers: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -105,6 +117,15 @@ export const DEFAULT_SETTINGS: Settings = {
   whisperCustomFile: "",
   expertOptions: false,
   whisperParameters: DEFAULT_WHISPER_PARAMETERS,
+  acceleration: "auto",
+  ollamaEndpoint: "http://127.0.0.1:11434",
+  ollamaModel: "",
+  ollamaEmbeddingModel: "",
+  aiTranslationLanguage: "English",
+  recognitionGlossary: "",
+  diarizationPython: "python",
+  diarizationModelFolder: "",
+  diarizationSpeakers: 0,
 };
 
 const STORAGE_KEYS: Record<keyof Settings, string> = {
@@ -125,6 +146,15 @@ const STORAGE_KEYS: Record<keyof Settings, string> = {
   whisperCustomFile: "whisperCustomFile",
   expertOptions: "expertOptions",
   whisperParameters: "whisperParameters",
+  acceleration: "acceleration",
+  ollamaEndpoint: "ollamaEndpoint",
+  ollamaModel: "ollamaModel",
+  ollamaEmbeddingModel: "ollamaEmbeddingModel",
+  aiTranslationLanguage: "aiTranslationLanguage",
+  recognitionGlossary: "recognitionGlossary",
+  diarizationPython: "diarizationPython",
+  diarizationModelFolder: "diarizationModelFolder",
+  diarizationSpeakers: "diarizationSpeakers",
 };
 
 export function loadSettings(): Settings {
@@ -139,6 +169,14 @@ export function loadSettings(): Settings {
   }
   // Parameters added in later versions get their defaults.
   settings.whisperParameters = { ...DEFAULT_WHISPER_PARAMETERS, ...settings.whisperParameters };
+  for (const key of ["ollamaEndpoint", "ollamaModel", "ollamaEmbeddingModel", "aiTranslationLanguage",
+    "recognitionGlossary", "diarizationPython", "diarizationModelFolder"] as const) {
+    if (typeof settings[key] !== "string") settings[key] = DEFAULT_SETTINGS[key];
+  }
+  if (!Number.isInteger(settings.diarizationSpeakers) || settings.diarizationSpeakers < 0 || settings.diarizationSpeakers > 32) {
+    settings.diarizationSpeakers = 0;
+  }
+  if (settings.acceleration !== "auto" && settings.acceleration !== "cpu") settings.acceleration = "auto";
   return settings;
 }
 
@@ -160,6 +198,7 @@ export function applyAppearance(appearance: Appearance) {
 
 /** What Settings shows about the main window's state; sent with `model-status`. */
 export interface ModelStatus {
+  gpuSupported: boolean;
   isIdle: boolean;
   isWhisperModelDownloaded: boolean;
   hasWhisperModelSource: boolean;

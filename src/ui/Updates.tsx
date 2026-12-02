@@ -46,7 +46,7 @@ export function UpdateSettings() {
           </span>
         </div>
         <div className="form-row footnote caption">
-          Checks published Transcriber releases on GitHub. View Update opens the release page with the CPU and GPU installers.
+          Checks published Transcriber releases on GitHub. View Update opens the release page with the Windows installer.
         </div>
       </div>
     </section>

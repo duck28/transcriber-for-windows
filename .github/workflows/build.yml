@@ -1,7 +1,7 @@
 # Builds and tests Transcriber for Windows on every push to main and on pull requests, and
 # builds the installers for release.yml. It doesn't publish anything itself.
 #
-# Two variants: "gpu" runs Whisper on the GPU through Vulkan (Intel, AMD and NVIDIA), "cpu" works everywhere.
+# One installer supports Vulkan acceleration and CPU fallback.
 name: Build
 
 on:
@@ -23,10 +23,6 @@ jobs:
       CARGO_TARGET_DIR: C:/t
       # The runner has ccache, which whisper.cpp would otherwise put in front of the MSVC compiler.
       GGML_CCACHE: "OFF"
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [gpu, cpu]
     steps:
       - uses: actions/checkout@v4
 
@@ -40,11 +36,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-          key: ${{ matrix.variant }}
+          key: unified-vulkan
 
       # The SDK is only needed to build; the app uses the Vulkan driver that comes with the graphics driver.
       - name: Install the Vulkan SDK
-        if: matrix.variant == 'gpu'
         shell: pwsh
         run: |
           $installer = "$env:RUNNER_TEMP\vulkan_sdk.exe"
@@ -56,34 +51,47 @@ jobs:
           "VULKAN_SDK=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "$root\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
+      # The executable imports the loader even on a PC without a Vulkan driver.
+      # Ship it beside the app so CPU fallback can start on those PCs too.
+      - name: Bundle the Vulkan loader
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force src-tauri/runtime | Out-Null
+          $loader = @("$env:VULKAN_SDK\Bin\vulkan-1.dll", "$env:WINDIR\System32\vulkan-1.dll") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $loader) { throw "Vulkan loader not found" }
+          Copy-Item -LiteralPath $loader -Destination src-tauri/runtime/vulkan-1.dll
+
       - run: npm ci
 
       # The Rust side embeds the built interface, so build it before Rust compiles.
       - run: npm run build
 
       - name: Unit tests
-        if: matrix.variant == 'cpu'
-        run: cargo test
+        run: cargo test --features vulkan
         working-directory: src-tauri
 
       # PowerShell, not bash: in bash, Git's /usr/bin/link would shadow MSVC's link.exe.
       - name: Build installers
         shell: pwsh
-        run: npx tauri build ${{ matrix.variant == 'gpu' && '--features vulkan' || '' }}
+        run: npx tauri build --features vulkan --config src-tauri/tauri.release.conf.json
 
-      # Both variants produce the same file names, so add the variant to them.
-      - name: Name the installers
-        shell: bash
+      - name: Verify installer and application startup
+        shell: pwsh
         run: |
-          cd /c/t/release/bundle
-          for f in nsis/*-setup.exe; do mv "$f" "${f%-setup.exe}_${{ matrix.variant }}-setup.exe"; done
-          for f in msi/*.msi; do mv "$f" "$(echo "$f" | sed -E 's/_x64_/_x64_${{ matrix.variant }}_/')"; done
-          ls -l nsis msi
+          $installers = @(Get-ChildItem C:/t/release/bundle/nsis/*-setup.exe)
+          if ($installers.Count -ne 1) { throw "Expected one Windows installer" }
+          $install = Start-Process $installers[0].FullName -ArgumentList '/S' -PassThru -Wait -WindowStyle Hidden
+          if ($install.ExitCode -ne 0) { throw "Installer failed: $($install.ExitCode)" }
+          $app = Join-Path $env:LOCALAPPDATA 'Transcriber'
+          if (-not (Test-Path "$app/vulkan-1.dll")) { throw "Bundled Vulkan loader missing" }
+          $process = Start-Process "$app/Transcriber.exe" -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 5
+          if ($process.HasExited) { throw "App exited during startup: $($process.ExitCode)" }
+          Stop-Process -Id $process.Id
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Transcriber-windows-${{ matrix.variant }}
+          name: Transcriber-windows
           if-no-files-found: error
           path: |
             C:/t/release/bundle/nsis/*.exe
-            C:/t/release/bundle/msi/*.msi

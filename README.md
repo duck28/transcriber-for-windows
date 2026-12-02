@@ -16,7 +16,7 @@ It's the Windows version of [Transcriber for Mac](https://github.com/duck28/tran
 - **Transcripts folder:** a sidebar with the save folder: make folders, rename, move and delete transcripts.
 - **Auto-save** after every segment, **Save Audio** as a `.wav` next to the transcript, and a warning before closing with unsaved work.
 - **Whisper models:** *Large v3 Turbo – fast* (≈ 550 MB, the default), full precision and smaller models, or a custom whisper.cpp model from Hugging Face. Models are downloaded once into `%APPDATA%\Transcriber\Whisper`; after that, transcription works offline. Expert options expose Whisper's decoding parameters.
-- **Updates:** checks published stable releases on startup and shows a notice when a newer version is available. **Settings › Updates** offers **Check Now** and a startup-check toggle. **View Update** opens the release page so you can choose the CPU or GPU installer.
+- **Updates:** checks published stable releases on startup and shows a notice when a newer version is available. **Settings › Updates** offers **Check Now** and a startup-check toggle. **View Update** opens the release page with the Windows installer.
 
 ## Local AI tools
 
@@ -59,14 +59,9 @@ The worker is bundled from `scripts/transcriber_diarize.py`; it uses only the se
 
 Requires Windows 10 or 11 (64-bit) with the WebView2 runtime, which Windows 11 already has (the installer adds it on Windows 10 if needed).
 
-Each release has two variants. Pick one from the [latest release](https://github.com/duck28/transcriber-for-windows/releases/latest):
+Download **Transcriber_<version>_x64-setup.exe** from the [latest release](https://github.com/duck28/transcriber-for-windows/releases/latest). This is the single Windows installer. It installs for your user account without administrator rights.
 
-- **GPU** (`Transcriber_<version>_x64_gpu-setup.exe`): runs Whisper on the graphics card through Vulkan (Intel, AMD and NVIDIA). Much faster; recommended for live transcription.
-- **CPU** (`Transcriber_<version>_x64_cpu-setup.exe`): runs Whisper on the processor only. Use it if the GPU version doesn't start or your graphics driver has no Vulkan support.
-
-Both are also available as `.msi` packages (`…_gpu_en-US.msi`, `…_cpu_en-US.msi`) for installing with administrator rights. The `.exe` installers install for your user account and need no administrator rights.
-
-Under **Settings › Speech Recognition › Transcription processor**, **GPU when available** uses Vulkan in the GPU build; **CPU** explicitly disables GPU use. The setting applies to live transcription, files, and YouTube audio, and reloads the model when changed. If GPU initialization fails, automatic mode retries on the CPU. The CPU installer cannot enable Vulkan at runtime; install the GPU variant to use this option.
+The installer includes Vulkan support for Intel, AMD and NVIDIA graphics cards, plus the Vulkan loader. Under **Settings › Speech Recognition › Transcription processor**, **GPU when available** tries the GPU and falls back to the CPU if initialization fails. Choose **CPU** to explicitly disable GPU use. Changing this setting reloads the model for the next transcription. There is no separate CPU or GPU download.
 
 ### The installers are not code-signed
 
@@ -80,7 +75,7 @@ The installers aren't signed with a code-signing certificate, so Windows doesn't
 Every release file is attested by the GitHub Actions run that built it ([build provenance](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations)). With the [GitHub CLI](https://cli.github.com):
 
 ```powershell
-gh attestation verify Transcriber_1.4.0_x64_gpu-setup.exe --repo duck28/transcriber-for-windows
+gh attestation verify Transcriber_1.4.0_x64-setup.exe --repo duck28/transcriber-for-windows
 ```
 
 ## Build from source
@@ -91,12 +86,12 @@ Needs Node.js 22+, Rust, the [Tauri prerequisites](https://v2.tauri.app/start/pr
 
 ```powershell
 npm install
-npx tauri build --features vulkan   # or without --features vulkan for CPU only
+npx tauri build --features vulkan   # development build; CPU fallback is included
 ```
 
 The equivalent shortcuts are `npm run tauri:build:gpu`, `npm run tauri:build:cpu`, and `npm run tauri:dev:gpu` for GPU-enabled development.
 
-The installers end up in `src-tauri/target/release/bundle/` (`nsis/*.exe` and `msi/*.msi`).
+The installers end up in `src-tauri/target/release/bundle/` (`nsis/*.exe`).
 
 If the GPU build stops in `whisper-rs-sys` with *No CMAKE_C_COMPILER could be found* or *C1041: cannot open program database*, the build folder is too deep for Windows' 260-character path limit (whisper.cpp builds its Vulkan shader generator several folders down). Build into a short folder instead, for example `$env:CARGO_TARGET_DIR = "C:\t"`; the installers then end up in `C:\t\release\bundle\`.
 
@@ -104,7 +99,7 @@ If the GPU build stops in `whisper-rs-sys` with *No CMAKE_C_COMPILER could be fo
 - `npm run dev` opens the interface in a browser with a simulated backend (sample transcription, fake files and devices), which is enough to work on the design, also on a Mac. `http://localhost:1420/#settings` opens the in-app Settings panel.
 - `cargo test` (in `src-tauri/`) runs the unit tests.
 - `npx playwright install chromium`, then `npm run test:ui`, runs transcript scrolling regressions in browser preview. Speech hardware and a Whisper model are not required.
-- The [build workflow](.github/workflows/build.yml) builds both variants for every push to `main` and every pull request.
+- The [build workflow](.github/workflows/build.yml) builds the unified installer for every push to `main` and every pull request.
 - `src-tauri/.cargo/config.toml` passes `/O2` to the MSVC compiler through `CL`, because otherwise whisper.cpp is built without optimization and runs many times slower.
 
 ## Releasing
@@ -114,7 +109,7 @@ If the GPU build stops in `whisper-rs-sys` with *No CMAKE_C_COMPILER could be fo
    ```powershell
    git tag v1.3.1; git push origin v1.3.1
    ```
-3. The [release workflow](.github/workflows/release.yml) checks that the tag matches all three versions, builds the GPU and CPU installers on Windows runners, attests them, and creates a **draft** release. Review it on GitHub and publish it.
+3. The [release workflow](.github/workflows/release.yml) checks that the tag matches all three versions, builds the unified Windows installer on Windows runners, attests them, and creates a **draft** release. Review it on GitHub and publish it.
 
 ## Code
 
@@ -136,3 +131,5 @@ If the GPU build stops in `whisper-rs-sys` with *No CMAKE_C_COMPILER could be fo
 ## License
 
 [MIT](LICENSE)
+
+The release workflow additionally stages the Vulkan loader and uses `src-tauri/tauri.release.conf.json` to include it and its license. CI installs the resulting EXE and checks that the installed app starts before uploading the installer.

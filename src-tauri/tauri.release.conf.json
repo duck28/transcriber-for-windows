@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "runtime/vulkan-1.dll": "vulkan-1.dll",
+      "licenses/Vulkan-Loader.txt": "licenses/Vulkan-Loader.txt"
+    }
+  }
+}

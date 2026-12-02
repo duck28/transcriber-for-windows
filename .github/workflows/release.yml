@@ -1,7 +1,7 @@
 # Builds Transcriber for Windows when a version tag (v1.2.3) is pushed, attests the installers
 # (build provenance), and creates a draft GitHub release to review and publish.
 #
-# Two variants: "gpu" runs Whisper on the GPU through Vulkan (Intel, AMD and NVIDIA), "cpu" works everywhere.
+# One Windows installer supports GPU acceleration and CPU fallback.
 name: Release
 
 on:
@@ -52,13 +52,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: Transcriber-windows-*
+          name: Transcriber-windows
           path: dist
 
       - name: Collect installers
         run: |
           mkdir release
-          find dist -type f \( -name '*.exe' -o -name '*.msi' \) -exec mv {} release/ \;
+          find dist -type f -name '*-setup.exe' -exec mv {} release/ \;
+          test "$(find release -type f | wc -l)" -eq 1
           ls -l release
 
       - name: Generate artifact attestation
@@ -70,10 +71,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Transcriber for Windows ${{ needs.version.outputs.version }}" \
             --draft \
             --verify-tag \
-            --generate-notes \
-            release/*
+            --generate-notes
+          fi
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber release/*

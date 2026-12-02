@@ -1,6 +1,7 @@
 node_modules/
 dist/
 release/
+src-tauri/runtime/
 src-tauri/target/
 src-tauri/gen/
 *.log

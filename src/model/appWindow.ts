@@ -5,6 +5,7 @@ import { isTauri } from "./backend";
 type Unlisten = () => void;
 
 export interface AppWindow {
+  hide(): Promise<void>;
   minimize(): void;
   toggleMaximize(): void;
   isMaximized(): Promise<boolean>;
@@ -20,6 +21,7 @@ async function makeTauriWindow(): Promise<AppWindow> {
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
   const current = getCurrentWindow();
   return {
+    hide: () => current.hide(),
     minimize: () => void current.minimize(),
     toggleMaximize: () => void current.toggleMaximize(),
     isMaximized: () => current.isMaximized(),
@@ -36,6 +38,7 @@ async function makeTauriWindow(): Promise<AppWindow> {
 
 function makePreviewWindow(): AppWindow {
   return {
+    hide: async () => {},
     minimize: () => {},
     toggleMaximize: () => {},
     isMaximized: async () => false,

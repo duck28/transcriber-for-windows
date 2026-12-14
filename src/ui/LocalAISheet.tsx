@@ -2,7 +2,7 @@ import { Copy, FileDown, LoaderCircle, RefreshCw, Sparkles, X } from "lucide-rea
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   askLibrary, askTranscript, generateMeetingNotes, listLocalModels, transformTranscript,
-  type AISource, type LocalModel,
+  type AISource, type AISegment, type LocalModel,
 } from "../model/ai";
 import { backend, isTauri } from "../model/backend";
 import { useModel } from "../model/TranscriptionModel";
@@ -36,7 +36,7 @@ export function LocalAISheet({ open, onClose, onSource }: { open: boolean; onClo
   const dialog = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const options = { endpoint: settings.ollamaEndpoint, model: settings.ollamaModel, embeddingModel: settings.ollamaEmbeddingModel };
-  const segments = model.segments.map((s) => ({ id: s.id, offset: s.offset, text: s.text, timestamp: model.timestamp(s) }));
+  const segments = model.segments;
   const ready = model.isIdle && !busy;
 
   const cancel = () => {
@@ -86,8 +86,20 @@ export function LocalAISheet({ open, onClose, onSource }: { open: boolean; onClo
   });
 
   const generate = () => void run(async (signal) => {
+    const snapshot: AISegment[] = [];
+    if (tab !== "ask" || !library) {
+      setMessage("Preparing transcript…");
+      for (let index = 0; index < segments.length; index++) {
+        if (index % 256 === 0 && segments.length > 256) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          signal.throwIfAborted();
+        }
+        const segment = segments[index];
+        snapshot.push({ id: segment.id, offset: segment.offset, text: segment.text, timestamp: model.timestamp(segment) ?? undefined });
+      }
+    }
     if (tab === "notes") {
-      const notes = await generateMeetingNotes(options, segments, signal, setMessage);
+      const notes = await generateMeetingNotes(options, snapshot, signal, setMessage);
       if (signal.aborted) return;
       const cite = (items: { text: string; sources: AISource[] }[]) => items.map((item) => `- ${item.text}${item.sources.length ? ` [${item.sources.map((s) => s.timestamp ?? clock(s.offset)).join(", ")}]` : ""}`).join("\n") || "- None stated.";
       setDraft(`# ${model.title || "Transcript"} — meeting notes\n\n## Summary\n${cite(notes.summary)}\n\n## Decisions\n${cite(notes.decisions)}\n\n## Action items\n${cite(notes.actions.map((a) => ({ ...a, text: `${a.text} (Owner: ${a.owner || "not stated"}; Due: ${a.due || "not stated"})` })))}`);
@@ -95,11 +107,11 @@ export function LocalAISheet({ open, onClose, onSource }: { open: boolean; onClo
     } else if (tab === "ask") {
       const answer = library
         ? await askLibrary(options, model.saveFolder, question, signal, setMessage)
-        : await askTranscript(options, segments, question, signal);
+        : await askTranscript(options, snapshot, question, signal);
       if (signal.aborted) return;
       setDraft(answer.text); setSources(answer.sources);
     } else if (tab === "rewrite") {
-      const text = await transformTranscript(options, segments, rewriteMode, settings.aiTranslationLanguage, signal, setMessage);
+      const text = await transformTranscript(options, snapshot, rewriteMode, settings.aiTranslationLanguage, signal, setMessage);
       if (!signal.aborted) { setDraft(text); setSources([]); }
     }
   });

@@ -1,4 +1,8 @@
 import { expect, test } from "@playwright/test";
+import { readFileSync } from "node:fs";
+
+const { version: currentVersion } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url)));
+const nextVersion = currentVersion.replace(/\d+$/, (patch) => String(Number(patch) + 1));
 
 const releasesAPI = "https://api.github.com/repos/duck28/transcriber-for-windows/releases/latest";
 const release = (tag = "v1.4.0") => ({ tag_name: tag, draft: false, prerelease: false,
@@ -37,17 +41,17 @@ test("rejects malformed versions and constructs the correct trusted CPU/GPU rele
 });
 
 test("manual check shows the update and opens its release page", async ({ page, context }) => {
-  await page.route(releasesAPI, (route) => route.fulfill({ json: release() }));
-  await context.route("https://github.com/duck28/transcriber-for-windows/releases/tag/v1.4.0",
+  await page.route(releasesAPI, (route) => route.fulfill({ json: release(`v${nextVersion}`) }));
+  await context.route(`https://github.com/duck28/transcriber-for-windows/releases/tag/v${nextVersion}`,
     (route) => route.fulfill({ body: "CPU and GPU installers", contentType: "text/html" }));
   await page.goto("/#settings");
   const updates = page.getByRole("region", { name: "Updates", exact: true });
   await updates.getByRole("button", { name: "Check Now", exact: true }).click();
-  await expect(updates.getByRole("status")).toHaveText("Transcriber 1.4.0 is available.");
+  await expect(updates.getByRole("status")).toHaveText(`Transcriber ${nextVersion} is available.`);
   const newPage = context.waitForEvent("page");
   await updates.getByRole("button", { name: "View Update", exact: true }).click();
   const opened = await newPage;
-  await expect(opened).toHaveURL("https://github.com/duck28/transcriber-for-windows/releases/tag/v1.4.0");
+  await expect(opened).toHaveURL(`https://github.com/duck28/transcriber-for-windows/releases/tag/v${nextVersion}`);
 });
 
 test("manual checks distinguish up-to-date, no releases and network errors", async ({ page }) => {
@@ -58,7 +62,7 @@ test("manual checks distinguish up-to-date, no releases and network errors", asy
   const updates = page.getByRole("region", { name: "Updates", exact: true });
   const check = updates.getByRole("button", { name: "Check Now", exact: true });
   await check.click();
-  await expect(updates.getByRole("status")).toHaveText("You're up to date (version 1.3.0).");
+  await expect(updates.getByRole("status")).toHaveText(`You're up to date (version ${currentVersion}).`);
   status = 404;
   await check.click();
   await expect(updates.getByRole("status")).toHaveText("No published stable release is available yet.");

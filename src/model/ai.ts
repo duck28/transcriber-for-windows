@@ -90,14 +90,23 @@ export async function listLocalModels(endpoint: string, signal?: AbortSignal): P
     .map((item) => ({ name: text(item.name), size: Number(item.size) || 0 })).sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function sourcesFor(segments: AISegment[]): ContextSource[] {
-  return segments.filter((segment) => segment.text.trim()).flatMap((segment, index) => {
+async function sourcesFor(segments: AISegment[], signal?: AbortSignal): Promise<ContextSource[]> {
+  const sources: ContextSource[] = [];
+  let sequence = 0;
+  for (const [index, segment] of segments.entries()) {
+    if (index % 256 === 0 && segments.length > 256) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      check(signal);
+    }
+    if (!segment.text.trim()) continue;
+    sequence++;
     // Splitting long phrases bounds embedding/context input while keeping the original timestamp/id.
     const parts = segment.text.match(/[\s\S]{1,1800}/g) ?? [];
-    return parts.map((part, partIndex) => ({ key: `s${index + 1}p${partIndex + 1}`, segmentId: String(segment.id),
+    sources.push(...parts.map((part, partIndex) => ({ key: `s${sequence}p${partIndex + 1}`, segmentId: String(segment.id),
       offset: Number.isFinite(segment.offset) ? Math.max(0, segment.offset) : 0, text: part,
-      ...(segment.timestamp ? { timestamp: segment.timestamp } : {}) }));
-  });
+      ...(segment.timestamp ? { timestamp: segment.timestamp } : {}) })));
+  }
+  return sources;
 }
 
 function groups<T>(items: T[], size: (item: T) => number, budget: number): T[][] {
@@ -162,7 +171,7 @@ function explicitValue(value: unknown, sources: AISource[]): string | null {
 }
 
 export async function generateMeetingNotes(options: AIOptions, segments: AISegment[], signal?: AbortSignal, onProgress?: Progress): Promise<MeetingNotes> {
-  const context = sourcesFor(segments);
+  const context = await sourcesFor(segments, signal);
   if (!context.length) throw new Error("Transcribe something before generating notes.");
   const batches = groups(context, (source) => source.text.length + 100, 12000);
   const notes: MeetingNotes = { summary: [], decisions: [], actions: [] };
@@ -243,9 +252,16 @@ async function answer(options: AIOptions, context: ContextSource[], question: st
 }
 
 export async function askTranscript(options: AIOptions, segments: AISegment[], question: string, signal?: AbortSignal): Promise<AIAnswer> {
-  let context = sourcesFor(segments);
+  let context = await sourcesFor(segments, signal);
   if (!context.length) throw new Error("Transcribe something before asking a question.");
-  if (contextText(context).length > 18000) context = (await ranked(options, context, question, signal)).slice(0, 8);
+  let length = 1;
+  for (const source of context) {
+    length += contextText([source]).length - 1;
+    if (length > 18000) {
+      context = (await ranked(options, context, question, signal)).slice(0, 8);
+      break;
+    }
+  }
   return answer(options, context, question, signal);
 }
 
@@ -295,7 +311,7 @@ export async function askLibrary(options: AIOptions, folder: string, question: s
 }
 
 export async function transformTranscript(options: AIOptions, segments: AISegment[], mode: "cleanup" | "translate", language: string, signal?: AbortSignal, onProgress?: Progress): Promise<string> {
-  const context = sourcesFor(segments);
+  const context = await sourcesFor(segments, signal);
   if (!context.length) throw new Error("Transcribe something before creating a draft.");
   if (mode === "translate" && !language.trim()) throw new Error("Choose a translation language in Settings › Local AI.");
   const batches = groups(context, (source) => source.text.length + 100, 9000), output: string[] = [];

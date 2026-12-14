@@ -69,6 +69,8 @@ export interface Backend {
   cancelImport(): Promise<void>;
   resetCancel(): Promise<void>;
   defaultSaveFolder(): Promise<string>;
+  readTranscript(path: string): Promise<string>;
+  setTrayEnabled(enabled: boolean): Promise<void>;
   writeText(path: string, contents: string): Promise<void>;
   uniquePath(folder: string, base: string, extension: string): Promise<string>;
   moveFile(from: string, to: string): Promise<void>;
@@ -141,6 +143,8 @@ async function makeTauriBackend(): Promise<Backend> {
     cancelImport: () => invoke("cancel_import"),
     resetCancel: () => invoke("reset_cancel"),
     defaultSaveFolder: () => invoke("default_save_folder"),
+    readTranscript: (path) => invoke("read_transcript", { path }),
+    setTrayEnabled: (enabled) => invoke("set_tray_enabled", { enabled }),
     writeText: (path, contents) => invoke("write_text", { path, contents }),
     uniquePath: (folder, base, extension) => invoke("unique_path", { folder, base, extension }),
     moveFile: (from, to) => invoke("move_file", { from, to }),
@@ -284,6 +288,10 @@ function makePreviewBackend(): Backend {
     cancelImport: async () => { cancelled = true; },
     resetCancel: async () => { cancelled = false; },
     defaultSaveFolder: async () => "C:\\Users\\You\\Documents\\Transcriber",
+    readTranscript: async (path) => path.endsWith("Interview.txt")
+      ? "[00:01] Clara will review the interview transcript.\r\n[00:09] The review is due Friday."
+      : SAMPLE.map((line, i) => `[00:${String(i * 3).padStart(2, "0")}] ${line}`).join("\r\n"),
+    setTrayEnabled: async () => {},
     writeText: async () => {},
     uniquePath: async (folder, base, extension) => `${folder}\\${base}.${extension}`,
     moveFile: async () => {},

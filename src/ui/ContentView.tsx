@@ -1,10 +1,11 @@
 import {
-  ArrowDown, AudioLines, AudioWaveform, Captions, ChevronDown, CircleArrowDown, Copy, FileDown, Folder, Globe,
+  ArrowDown, AudioLines, AudioWaveform, Captions, ChevronDown, CircleArrowDown, Copy, FileDown, FileText, Folder, Globe,
   ListChecks, Mic, MicOff, MicVocal, PanelLeft, Plus, Settings, Share, SquareArrowDown, SquarePen, SquarePlay,
   Sparkles, TriangleAlert, Volume2, VolumeX,
 } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { backend, isTauri } from "../model/backend";
+import { isTextTranscript } from "../model/plainText";
 import { whisperLanguageCode } from "../model/languages";
 import { SUBTITLE_FORMATS } from "../model/subtitles";
 import { SYSTEM_AUDIO_SOURCE_ID, useModel, type TranscriptionModel } from "../model/TranscriptionModel";
@@ -29,6 +30,19 @@ export function ContentView() {
   const [isScrolledBack, setScrolledBack] = useState(false);
   const showsEmptyState = model.segments.length === 0 && model.partialText === "";
   const { showsSidebar } = model.settings;
+  const isOpenedText = model.source.kind === "text";
+  const segments = model.segments;
+  const transcriptRows = useMemo(() => {
+    const rows = segments.map((segment) => (
+      <SegmentRow key={segment.id} id={`segment-${segment.id}`} timestamp={model.timestamp(segment)} text={segment.text} />
+    ));
+    if (!isOpenedText || rows.length <= 100) return rows;
+    const groups = [];
+    for (let index = 0; index < rows.length; index += 100) {
+      groups.push(<div key={index} className="transcript-row-group">{rows.slice(index, index + 100)}</div>);
+    }
+    return groups;
+  }, [segments, model.transcriptID, model, isOpenedText]);
 
   useKeyboardShortcuts(model);
   useFileDrop(model, setDropTargeted);
@@ -37,9 +51,9 @@ export function ContentView() {
 
   // Keep the newest text in view, unless the user scrolled back to read.
   useLayoutEffect(() => {
-    followsNewText.current = true;
+    followsNewText.current = !isOpenedText;
     setScrolledBack(false);
-  }, [model.transcriptID]);
+  }, [model.transcriptID, isOpenedText]);
 
   useLayoutEffect(() => {
     const element = scroller.current;
@@ -87,7 +101,7 @@ export function ContentView() {
           <Toolbar model={model} onOpenAI={() => setShowsAI(true)} />
         </TitleBar>
 
-        <div ref={scroller} className="transcript" onScroll={onScroll} tabIndex={0} aria-label="Transcript"
+        <div key={model.transcriptID} ref={scroller} className="transcript" onScroll={onScroll} tabIndex={0} aria-label="Transcript"
              onWheel={(event) => { if (event.deltaY < 0) pauseFollowing(); }}
              onKeyDown={(event) => {
                if (["ArrowUp", "PageUp", "Home"].includes(event.key) || (event.key === " " && event.shiftKey)) {
@@ -95,9 +109,7 @@ export function ContentView() {
                }
              }}>
           <div className="rows">
-            {model.segments.map((segment) => (
-              <SegmentRow key={segment.id} id={`segment-${segment.id}`} timestamp={model.timestamp(segment)} text={segment.text} />
-            ))}
+            {transcriptRows}
             {model.partialText !== "" && <SegmentRow timestamp={null} text={model.partialText} />}
           </div>
         </div>
@@ -115,7 +127,7 @@ export function ContentView() {
 
       {isDropTargeted && (
         <div className="drop-highlight">
-          <span className="drop-label glass"><FileDown size={18} />Drop to Transcribe</span>
+          <span className="drop-label glass"><FileDown size={18} />Drop Audio or a Transcript</span>
         </div>
       )}
       {model.showYouTubeImport && <YouTubeImportSheet />}
@@ -234,12 +246,14 @@ function Toolbar({ model, onOpenAI }: { model: TranscriptionModel; onOpenAI: () 
       </div>
       <div className="toolbar-group glass">
         <MenuButton className="toolbar-button with-chevron" ariaLabel="Import"
-                    disabled={!model.isIdle || !model.isSelectedLocaleInstalled}
-                    title="Transcribe a recording, such as a voice memo, or a YouTube video"
+                    disabled={!model.isIdle}
+                    title="Open a transcript or transcribe audio or video"
                     label={<><Plus size={17} /><ChevronDown size={10} /></>}
                     entries={() => [
-                      item(narratorMode ? "Voiceover…" : "Audio File…", () => void model.chooseAudioFile(), { icon: <AudioLines size={14} /> }),
-                      item("YouTube Video…", () => model.setShowYouTubeImport(true), { icon: <SquarePlay size={14} /> }),
+                      item("Open Transcript…", () => void model.chooseTextTranscript(), { icon: <FileText size={14} /> }),
+                      separator,
+                      item(narratorMode ? "Voiceover…" : "Audio File…", () => void model.chooseAudioFile(), { icon: <AudioLines size={14} />, disabled: !model.isSelectedLocaleInstalled }),
+                      item("YouTube Video…", () => model.setShowYouTubeImport(true), { icon: <SquarePlay size={14} />, disabled: !model.isSelectedLocaleInstalled }),
                     ]} />
         <button className="toolbar-button" disabled={!model.canStartNewTranscript} aria-label="New Transcript"
                 title="Start a new transcript (Ctrl+N)" onClick={() => void model.newTranscript()}>
@@ -275,6 +289,9 @@ function Toolbar({ model, onOpenAI }: { model: TranscriptionModel; onOpenAI: () 
 // MARK: - Empty state
 
 function EmptyState({ model }: { model: TranscriptionModel }) {
+  const openTranscript = <button className="glass-button" disabled={!model.isIdle} onClick={() => void model.chooseTextTranscript()}>
+    <FileText size={14} />Open Transcript…
+  </button>;
   const unavailable = (icon: React.ReactNode, title: string, description: string, actions?: React.ReactNode, animated = false) => (
     <div className="unavailable">
       <span className={`unavailable-icon${animated ? " animated" : ""}`}>{icon}</span>
@@ -294,15 +311,16 @@ function EmptyState({ model }: { model: TranscriptionModel }) {
   if (model.settings.narratorMode) {
     return unavailable(<Captions size={40} strokeWidth={1.6} />, "Narrator Mode",
       "Drop a voiceover here to turn it into subtitles timed to every word. Export them as SRT for DaVinci Resolve and Premiere Pro, or as a Final Cut Pro project with the voiceover and captions already in sync.",
-      <button className="glass-button prominent" disabled={!model.isSelectedLocaleInstalled} onClick={() => void model.chooseAudioFile()}>
+      <>{openTranscript}<button className="glass-button prominent" disabled={!model.isSelectedLocaleInstalled} onClick={() => void model.chooseAudioFile()}>
         <AudioLines size={14} />Choose Voiceover…
-      </button>);
+      </button></>);
   }
   return unavailable(<MicVocal size={40} strokeWidth={1.6} />, "Ready to Transcribe",
     model.usesMicrophone
       ? "Press the record button to transcribe what your microphone hears, or transcribe a recording or a YouTube video. You can also drop an audio file here."
       : "Press the record button to transcribe whatever your PC is playing, or transcribe a recording or a YouTube video. You can also drop an audio file here.",
     <>
+      {openTranscript}
       <button className="glass-button" disabled={!model.isSelectedLocaleInstalled} onClick={() => void model.chooseAudioFile()}>
         <AudioLines size={14} />Transcribe a File…
       </button>
@@ -409,12 +427,17 @@ function languageEntries(model: TranscriptionModel): MenuEntry[] {
   return entries;
 }
 
+function MeterWaveform({ model }: { model: TranscriptionModel }) {
+  const level = useSyncExternalStore(model.subscribeMeter, model.getLevel);
+  return <Waveform level={level} isActive={model.isRunning} />;
+}
+
 function MeterControls({ model }: { model: TranscriptionModel }) {
   const elapsed = useElapsed(model.runStartedAt);
   const { recordAudio } = model.settings;
   return (
     <div className="capsule meter glass">
-      <Waveform level={model.level} isActive={model.isRunning} />
+      <MeterWaveform model={model} />
       <span className={`timer${model.runStartedAt ? "" : " secondary"}`}>{elapsed}</span>
       <button className={`record-audio${recordAudio ? " on" : ""}`} disabled={model.isRunning}
               aria-pressed={recordAudio} aria-label="Save Audio"
@@ -490,7 +513,10 @@ function useFileDrop(model: TranscriptionModel, setTargeted: (targeted: boolean)
         } else if (payload.type === "drop") {
           setTargeted(false);
           const path = payload.paths[0];
-          if (path && model.isIdle) void model.transcribeFile(path);
+          if (path && model.isIdle) {
+            if (isTextTranscript(path)) void model.openTextTranscript(path);
+            else void model.transcribeFile(path);
+          }
         } else {
           setTargeted(false);
         }

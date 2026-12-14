@@ -17,4 +17,5 @@ export interface Library {
   /** Asks first, then moves the item to the Recycle Bin; returns whether it was deleted. */
   remove(path: string, isFolder: boolean): Promise<boolean>;
   chooseFolder(): void;
+  openTranscript(path: string): Promise<boolean>;
 }

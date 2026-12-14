@@ -1615,3 +1615,7 @@ button:disabled,
 .plain-button:hover:not(:disabled) {
   background: var(--glass-hover);
 }
+
+/* Avoid laying out distant passages until they come near the imported transcript viewport. */
+.transcript-row-group { display: flex; flex-direction: column; gap: 2px; content-visibility: auto; contain-intrinsic-block-size: auto 3600px; }
+.transcript-row-group .row { animation: none; }

@@ -5,6 +5,7 @@ import {
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { backend, type LibraryEntry } from "../model/backend";
+import { isTextTranscript } from "../model/plainText";
 import type { Library } from "../model/library";
 import { AUDIO_FILE_EXTENSIONS, parentFolder, relocatedPath, samePath } from "../model/TranscriptionModel";
 import { ContextMenu, item, section, separator, type MenuEntry } from "./Menu";
@@ -30,7 +31,7 @@ interface Drag {
 /**
  * The transcript folder, on the left of the window like the left page of an open book: make folders, rename,
  * delete (to the Recycle Bin), and move files and folders by dragging them onto a folder (or with Move To in the
- * context menu). Double-click opens a file.
+ * context menu). Click a text transcript to open it here, or double-click another file to open it in its default app.
  *
  * Dragging uses pointer events: the window takes file drops from Explorer, which turns off HTML drag and drop.
  */
@@ -180,7 +181,10 @@ export function Sidebar({ library, onClose }: { library: Library; onClose: () =>
     }
     const entries: MenuEntry[] = entry.isFolder
       ? [item("New Folder Inside", () => void newFolder(entry.path), { icon: <FolderPlus size={13} /> })]
-      : [item("Open", () => void backend.openPath(entry.path), { icon: <SquareArrowOutUpRight size={13} /> })];
+      : [
+          ...(isTextTranscript(entry.path) ? [item("Open in Transcriber", () => void library.openTranscript(entry.path), { icon: <FileText size={13} /> })] : []),
+          item("Open in Default App", () => void backend.openPath(entry.path), { icon: <SquareArrowOutUpRight size={13} /> }),
+        ];
     entries.push(
       item("Rename", () => setRenaming(entry.path), { icon: <Pencil size={13} /> }),
       item("Show in Explorer", () => void backend.revealInExplorer(entry.path), { icon: <FolderOpen size={13} /> }),
@@ -217,8 +221,9 @@ export function Sidebar({ library, onClose }: { library: Library; onClose: () =>
                  if (suppressClick.current) return;
                  setSelected(entry.path);
                  if (entry.isFolder) toggle(entry.path);
+                 else if (isTextTranscript(entry.path)) void library.openTranscript(entry.path);
                }}
-               onDoubleClick={() => !entry.isFolder && void backend.openPath(entry.path)}
+               onDoubleClick={() => !entry.isFolder && !isTextTranscript(entry.path) && void backend.openPath(entry.path)}
                onContextMenu={(e) => {
                  e.preventDefault();
                  e.stopPropagation();
@@ -281,6 +286,7 @@ export function Sidebar({ library, onClose }: { library: Library; onClose: () =>
                } else if (e.key === "Enter") {
                  e.preventDefault();
                  if (entry.isFolder) toggle(entry.path);
+                 else if (isTextTranscript(entry.path)) void library.openTranscript(entry.path);
                  else void backend.openPath(entry.path);
                }
              }}>

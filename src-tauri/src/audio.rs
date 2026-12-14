@@ -50,7 +50,8 @@ impl Capture {
             let stream = (|| -> Result<cpal::Stream, String> {
                 let host = cpal::default_host();
                 let (device, config) = if source == SYSTEM_AUDIO_SOURCE_ID {
-                    // An output device used as an input records what it plays (loopback).
+                    // WASAPI loopback uses the output endpoint’s mix format. Preserve its
+                    // negotiated rate for WAV and convert only the samples sent to Whisper.
                     let device = host.default_output_device().ok_or("No audio output device was found.")?;
                     let config = device.default_output_config().map_err(|e| e.to_string())?;
                     (device, config)
@@ -254,5 +255,35 @@ impl AudioRecorder {
     pub fn finish(&mut self) -> Option<String> {
         self.sender.take();
         self.thread.take().and_then(|t| t.join().ok().flatten())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_rates_preserve_the_same_duration_in_whisper_and_saved_audio() {
+        for (rate, channels) in [(16_000, 1), (44_100, 2), (48_000, 2)] {
+            let raw = vec![0.25; rate as usize * channels as usize];
+            let mut converter = SpeechConverter::new(rate, channels);
+            let mut output = Vec::new();
+            for block in raw.chunks(257 * channels as usize) {
+                output.extend(converter.convert(block));
+            }
+            assert!(output.len().abs_diff(SPEECH_RATE as usize) <= 1, "{rate} Hz");
+            assert!(output[output.len() / 2] > 0.24, "{rate} Hz");
+
+            let path = std::env::temp_dir().join(format!("transcriber-rate-{}-{rate}.wav", std::process::id()));
+            let mut recorder = AudioRecorder::new(path.clone());
+            recorder.append(&raw, rate, channels);
+            assert_eq!(recorder.finish(), None);
+            let recording = hound::WavReader::open(&path).unwrap();
+            assert_eq!(recording.spec().sample_rate, rate);
+            assert_eq!(recording.spec().channels, channels);
+            assert_eq!(recording.duration(), rate);
+            drop(recording);
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }

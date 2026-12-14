@@ -3,6 +3,7 @@
 
 import { useSyncExternalStore } from "react";
 import { backend, type InputDevice, type ModelSource, type Passage, type YTDLPTool } from "./backend";
+import { isTextTranscript, TEXT_EXTENSIONS, type TextSegment } from "./plainText";
 import type { Library } from "./library";
 import {
   availableLocales, displayName, preferredLocale, usesSwissSpelling, whisperLanguageCode,
@@ -23,11 +24,13 @@ export interface TranscriptSegment {
   text: string;
   /** When the segment ends; only known for subtitle cues. */
   end?: number;
+  importedTimestamp?: string;
 }
 
 export type TranscriptSource =
   | { kind: "live" }
   | { kind: "file"; path: string }
+  | { kind: "text"; path: string }
   | { kind: "youtube"; url: string }
   /** A voiceover turned into subtitles (narrator mode). */
   | { kind: "narration"; path: string };
@@ -93,6 +96,17 @@ export class TranscriptionModel {
   /** When the current live run started, for the elapsed-time display. */
   runStartedAt: number | null = null;
   level = 0;
+  private meterListeners = new Set<() => void>();
+  subscribeMeter = (listener: () => void) => {
+    this.meterListeners.add(listener);
+    return () => this.meterListeners.delete(listener);
+  };
+  getLevel = () => this.level;
+  private setLevel(level: number) {
+    if (this.level === level) return;
+    this.level = level;
+    this.meterListeners.forEach((listener) => listener());
+  }
   silentTooLong = false;
   inputDevices: InputDevice[] = [];
   private lastSoundAt = Date.now();
@@ -103,6 +117,8 @@ export class TranscriptionModel {
   showYouTubeImport = false;
   showSettings = false;
   private importCancelled = false;
+  private textRequest = 0;
+  private confirmingTextOpen = false;
 
   errorMessage: string | null = null;
   dialog: Dialog | null = null;
@@ -172,6 +188,7 @@ export class TranscriptionModel {
     this.refreshInputDevices();
     this.refreshWhisperModel();
     this.refreshYTDLP();
+    if (this.settings.showsTray) void this.updateTray(true);
     void backend.listen<{ key: keyof Settings; value: never }>("settings-changed", ({ key, value }) => {
       if (JSON.stringify(this.settings[key]) !== JSON.stringify(value)) this.applySetting(key, value, false);
     });
@@ -221,6 +238,7 @@ export class TranscriptionModel {
     this.settings = { ...this.settings, [key]: value };
     if (store) storeSetting(key, value);
     switch (key) {
+      case "showsTray": void this.updateTray(Boolean(value)); break;
       case "autosave": this.autosave(); break;
       case "ytDLPPath": this.refreshYTDLP(600); break;
       case "subtitleStyle": this.rebuildSubtitles(); break;
@@ -228,6 +246,19 @@ export class TranscriptionModel {
       case "whisperModel": case "whisperCustomRepo": case "whisperCustomFile": case "acceleration": this.refreshWhisperModel(); break;
     }
     this.changed();
+  }
+
+  private async updateTray(enabled: boolean) {
+    try {
+      await backend.setTrayEnabled(enabled);
+    } catch (error) {
+      if (this.settings.showsTray === enabled) {
+        this.settings = { ...this.settings, showsTray: false };
+        storeSetting("showsTray", false);
+        this.errorMessage = `Couldn't enable the system tray icon: ${error}`;
+        this.changed();
+      }
+    }
   }
 
   get saveFolder() {
@@ -441,7 +472,7 @@ export class TranscriptionModel {
     if (!this.isRunning) return;
     this.isRunning = false;
     this.runStartedAt = null;
-    this.level = 0;
+    this.setLevel(0);
     this.silentTooLong = false;
     this.changed();
     const recorderError = await backend.stopLive().catch((error) => String(error));
@@ -455,12 +486,15 @@ export class TranscriptionModel {
 
   private updateLevel(newLevel: number) {
     if (!this.isRunning) return;
-    this.level = newLevel;
+    this.setLevel(newLevel);
     const now = Date.now();
     if (newLevel > 0.0005) this.lastSoundAt = now;
     // A muted or disconnected source delivers silence instead of an error.
-    this.silentTooLong = now - this.lastSoundAt > 10_000;
-    this.changed();
+    const silent = now - this.lastSoundAt > 10_000;
+    if (this.silentTooLong !== silent) {
+      this.silentTooLong = silent;
+      this.changed();
+    }
   }
 
   private static liveTitle() {
@@ -473,6 +507,7 @@ export class TranscriptionModel {
   /** Clears the transcript (asking first if it isn't saved). The saved file is kept. */
   newTranscript = async (): Promise<boolean> => {
     if (!this.isIdle || !(await this.confirmUnsavedChanges())) return false;
+    this.textRequest++;
     this.transcriptID++;
     this.segments = [];
     this.narrationWords = [];
@@ -532,7 +567,8 @@ export class TranscriptionModel {
     this.autosave();
   }
 
-  timestamp(segment: TranscriptSegment): string {
+  timestamp(segment: TranscriptSegment): string | null {
+    if (this.source.kind === "text") return segment.importedTimestamp ?? null;
     if (this.source.kind === "live") {
       const d = new Date(this.startDate + segment.offset * 1000);
       return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
@@ -551,20 +587,24 @@ export class TranscriptionModel {
   transcriptText(includingPartial = true): string {
     const lines: string[] = [];
     switch (this.source.kind) {
-      case "live": break;
+      case "live": case "text": break;
       case "file": case "narration": lines.push(this.title, `Source: ${lastPathComponent(this.source.path)}`, ""); break;
       case "youtube": lines.push(this.title, `Source: ${this.source.url}`, ""); break;
     }
-    lines.push(...this.segments.map((segment) => `[${this.timestamp(segment)}] ${segment.text}`));
+    for (const segment of this.segments) {
+      const stamp = this.timestamp(segment);
+      lines.push(stamp ? `[${stamp}] ${segment.text}` : segment.text);
+    }
     if (includingPartial && this.partialText) lines.push(this.partialText);
     // Windows line endings, so Notepad and friends show the lines.
-    return lines.join("\r\n");
+    return lines.join(this.source.kind === "text" ? "\r\n\r\n" : "\r\n");
   }
 
   get statusText() {
     const count = this.segments.length === 1 ? "1 segment" : `${this.segments.length} segments`;
     if (this.segments.length === 0) return "Transcribed on this PC";
     if (this.hasUnsavedChanges) return `${count} · Not saved`;
+    if (this.source.kind === "text") return `${count} · Opened from ${lastPathComponent(this.source.path)}`;
     if (this.savedPath) return `${count} · Saved to ${lastPathComponent(this.savedPath)}`;
     return count;
   }
@@ -576,7 +616,7 @@ export class TranscriptionModel {
   }
 
   private async writeAutosave() {
-    if (!this.settings.autosave || this.segments.length === 0) return;
+    if (this.source.kind === "text" || !this.settings.autosave || this.segments.length === 0) return;
     try {
       const path = this.savedPath ?? (await this.uniquePath("txt"));
       await backend.writeText(path, this.transcriptText(false));
@@ -632,6 +672,7 @@ export class TranscriptionModel {
 
   revealInExplorer = () => {
     if (this.savedPath) void backend.revealInExplorer(this.savedPath);
+    else if (this.source.kind === "text") void backend.revealInExplorer(this.source.path);
     else void backend.openPath(this.saveFolder);
   };
 
@@ -653,7 +694,8 @@ export class TranscriptionModel {
   get library(): Library {
     return {
       root: this.saveFolder,
-      currentPath: this.savedPath,
+      currentPath: this.savedPath ?? (this.source.kind === "text" ? this.source.path : null),
+      openTranscript: this.openTextTranscript,
       version: this.libraryVersion,
       createFolder: this.createLibraryFolder,
       rename: this.renameLibraryItem,
@@ -711,6 +753,14 @@ export class TranscriptionModel {
     return this.serialized(async () => {
       try {
         const to = await change();
+        if (from !== null && this.source.kind === "text") {
+          const previous = this.source.path;
+          const next = relocatedPath(previous, from, to);
+          if (previous !== next) {
+            this.source = { kind: "text", path: next };
+            if (!this.titleChosen && samePath(previous, from)) this.title = deletingPathExtension(lastPathComponent(next));
+          }
+        }
         if (from !== null && this.savedPath) {
           const renamedOwnFile = samePath(this.savedPath, from) && samePath(parentFolder(from), parentFolder(to));
           this.savedPath = relocatedPath(this.savedPath, from, to);
@@ -731,6 +781,54 @@ export class TranscriptionModel {
   }
 
   // MARK: - Imports
+
+  chooseTextTranscript = async () => {
+    const path = await backend.openFileDialog({ filters: [{ name: "Text transcripts", extensions: TEXT_EXTENSIONS }] });
+    if (path) await this.openTextTranscript(path);
+  };
+
+  openTextTranscript = async (path: string): Promise<boolean> => {
+    if (!this.isIdle || this.confirmingTextOpen || !isTextTranscript(path)) return false;
+    const request = ++this.textRequest;
+    if (this.source.kind === "text" && samePath(this.source.path, path)) return true;
+    const current = () => request === this.textRequest && this.isIdle;
+    try {
+      const contents = await backend.readTranscript(path);
+      if (!current()) return false;
+      const worker = new Worker(new URL("./transcriptWorker.ts", import.meta.url), { type: "module" });
+      const segments = await new Promise<TextSegment[]>((resolve, reject) => {
+        worker.onmessage = ({ data }) => data.segments ? resolve(data.segments) : reject(new Error(data.error));
+        worker.onerror = () => reject(new Error("The transcript could not be read."));
+        worker.postMessage(contents);
+      }).finally(() => worker.terminate());
+      if (!current()) return false;
+      this.confirmingTextOpen = true;
+      try {
+        if (!(await this.confirmUnsavedChanges()) || !current()) return false;
+        this.source = { kind: "text", path };
+        this.title = deletingPathExtension(lastPathComponent(path));
+        this.titleChosen = false;
+        this.segments = segments;
+        this.partialText = "";
+        this.subtitleCues = [];
+        this.narrationWords = [];
+        this.savedPath = null;
+        this.hasUnsavedChanges = false;
+        this.lastAutosaveError = null;
+        this.transcriptID++;
+        this.changed();
+        return true;
+      } finally {
+        this.confirmingTextOpen = false;
+      }
+    } catch (error) {
+      if (current()) {
+        this.errorMessage = `Couldn't open transcript: ${error}`;
+        this.changed();
+      }
+      return false;
+    }
+  };
 
   chooseAudioFile = async () => {
     const path = await backend.openFileDialog({ filters: [{ name: "Audio and Video", extensions: AUDIO_FILE_EXTENSIONS }] });

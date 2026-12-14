@@ -78,6 +78,7 @@ export interface Settings {
   frameRate: VideoFrameRate;
   appearance: Appearance;
   /** Whether the transcript folder is shown on the left of the main window. */
+  showsTray: boolean;
   showsSidebar: boolean;
   localeIdentifier: string;
   /** Languages used to transcribe, most recent first. */
@@ -109,6 +110,7 @@ export const DEFAULT_SETTINGS: Settings = {
   subtitleStyle: "standard",
   frameRate: "30",
   appearance: "system",
+  showsTray: false,
   showsSidebar: false,
   localeIdentifier: "",
   recentLocales: [],
@@ -138,6 +140,7 @@ const STORAGE_KEYS: Record<keyof Settings, string> = {
   subtitleStyle: "subtitleStyle",
   frameRate: "frameRate",
   appearance: "appearance",
+  showsTray: "showsTray",
   showsSidebar: "showsSidebar",
   localeIdentifier: "localeIdentifier",
   recentLocales: "recentLocales",

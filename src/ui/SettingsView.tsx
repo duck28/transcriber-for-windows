@@ -65,6 +65,10 @@ export function SettingsView() {
           <Row label="Appearance">
             <Segmented value={settings.appearance} options={APPEARANCES} onChange={(v) => set("appearance", v)} />
           </Row>
+          <Row label="System tray">
+            <label><input type="checkbox" checked={settings.showsTray} onChange={(event) => set("showsTray", event.target.checked)} /> Show Transcriber in the system tray</label>
+          </Row>
+          <Footnote>Keep Transcriber running when you close its window. Use the tray menu to open a transcript, start or stop recording, or quit.</Footnote>
         </div>
 
         <Section title="Speech Recognition" disabled={!isIdle}>

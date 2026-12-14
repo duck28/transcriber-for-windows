@@ -102,12 +102,18 @@ struct LiveOptions {
 
 /// Emits `live-partial` (preview text), `live-final` (finished phrases) and `live-level` (RMS).
 #[tauri::command]
-fn start_live(options: LiveOptions, app: AppHandle, state: State<AppState>) -> Result<()> {
-    let context = state.engine.context().ok_or("Choose a Whisper model in Settings › Speech Recognition.")?;
-    let session = live::LiveSession::start(app, context, &options.source, options.language, options.parameters,
-                                           options.swiss_spelling, options.record_path.map(PathBuf::from))?;
-    *state.live.lock().unwrap() = Some(session);
-    Ok(())
+async fn start_live(options: LiveOptions, app: AppHandle) -> Result<()> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut live = state.live.lock().unwrap();
+        if live.is_some() {
+            return Err("Transcription is already running.".into());
+        }
+        let context = state.engine.context().ok_or("Choose a Whisper model in Settings › Speech Recognition.")?;
+        *live = Some(live::LiveSession::start(app.clone(), context, &options.source, options.language, options.parameters,
+                                            options.swiss_spelling, options.record_path.map(PathBuf::from))?);
+        Ok(())
+    }).await.map_err(|error| error.to_string())?
 }
 
 /// Stops listening; resolves once the last phrase has been emitted. Returns an error message if the
@@ -168,6 +174,44 @@ fn default_save_folder() -> String {
 }
 
 #[tauri::command]
+async fn read_transcript(path: String) -> Result<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Read;
+
+        const LIMIT: u64 = 8 * 1024 * 1024;
+        let path = Path::new(&path);
+        let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
+        if !matches!(extension.as_str(), "txt" | "text" | "md" | "markdown") {
+            return Err("Choose a plain-text or Markdown transcript.".into());
+        }
+        let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+        if !file.metadata().map_err(|error| error.to_string())?.is_file() {
+            return Err("Choose a regular transcript file.".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("This transcript is larger than 8 MB.".into());
+        }
+        if let Some((little_endian, text)) = bytes.strip_prefix(&[0xff, 0xfe]).map(|text| (true, text))
+            .or_else(|| bytes.strip_prefix(&[0xfe, 0xff]).map(|text| (false, text))) {
+            if text.len() % 2 != 0 {
+                return Err("The transcript has invalid UTF-16 text.".into());
+            }
+            let units: Vec<_> = text.chunks_exact(2).map(|pair| {
+                let pair = [pair[0], pair[1]];
+                if little_endian { u16::from_le_bytes(pair) } else { u16::from_be_bytes(pair) }
+            }).collect();
+            return String::from_utf16(&units).map_err(|error| error.to_string());
+        }
+        if bytes.contains(&0) {
+            return Err("The file is not a plain-text transcript.".into());
+        }
+        String::from_utf8(bytes).map_err(|_| "Choose a UTF-8 or UTF-16 text file.".into())
+    }).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn write_text(path: String, contents: String) -> Result<()> {
     if let Some(parent) = Path::new(&path).parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -215,13 +259,15 @@ fn remove_folder(path: String) {
 // MARK: - Transcript folder
 
 #[tauri::command]
-fn list_folder(path: String) -> Result<Vec<library::Entry>> {
-    library::list(Path::new(&path))
+async fn list_folder(path: String) -> Result<Vec<library::Entry>> {
+    tauri::async_runtime::spawn_blocking(move || library::list(Path::new(&path)))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn list_subfolders(root: String) -> Vec<String> {
-    library::subfolders(Path::new(&root))
+async fn list_subfolders(root: String) -> Result<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || library::subfolders(Path::new(&root)))
+        .await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -379,6 +425,62 @@ async fn youtube_download_audio(tool: youtube::Tool, video: String, folder: Stri
     }).await
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+fn set_tray_enabled(enabled: bool, app: AppHandle) -> Result<()> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    const TRAY_ID: &str = "transcriber";
+    if !enabled {
+        app.remove_tray_by_id(TRAY_ID);
+        return Ok(());
+    }
+    if app.tray_by_id(TRAY_ID).is_some() {
+        return Ok(());
+    }
+    let build = || -> tauri::Result<()> {
+        let show = MenuItem::with_id(&app, "show", "Show Transcriber", true, None::<&str>)?;
+        let start = MenuItem::with_id(&app, "start", "Start Transcribing", true, None::<&str>)?;
+        let stop = MenuItem::with_id(&app, "stop", "Stop Transcribing", true, None::<&str>)?;
+        let open = MenuItem::with_id(&app, "open", "Open Transcript…", true, None::<&str>)?;
+        let quit = MenuItem::with_id(&app, "quit", "Quit Transcriber", true, None::<&str>)?;
+        let separator = PredefinedMenuItem::separator(&app)?;
+        let menu = Menu::with_items(&app, &[&show, &start, &stop, &open, &separator, &quit])?;
+        let mut tray = TrayIconBuilder::with_id(TRAY_ID)
+            .tooltip("Transcriber")
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .on_tray_icon_event(|tray, event| {
+                if matches!(event, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) {
+                    show_main_window(tray.app_handle());
+                }
+            })
+            .on_menu_event(|app, event| {
+                let action = event.id().as_ref();
+                if matches!(action, "show" | "start" | "open" | "quit") {
+                    show_main_window(app);
+                }
+                if matches!(action, "start" | "stop" | "open" | "quit") {
+                    let _ = app.emit_to("main", "tray-action", action);
+                }
+            });
+        if let Some(icon) = app.default_window_icon() {
+            tray = tray.icon(icon.clone());
+        }
+        tray.build(&app)?;
+        Ok(())
+    };
+    build().map_err(|error| error.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -405,7 +507,7 @@ pub fn run() {
             whisper_status, models_folder, prepare_whisper, preload_whisper,
             list_input_devices, start_live, stop_live,
             transcribe_file, audio_info, cancel_import, reset_cancel,
-            default_save_folder, write_text, unique_path, move_file, make_temp_folder, remove_folder,
+            default_save_folder, read_transcript, set_tray_enabled, write_text, unique_path, move_file, make_temp_folder, remove_folder,
             list_folder, list_subfolders, create_folder, rename_entry, move_entry, rename_transcript, delete_entry,
             plan_sidebar, set_window_frame, set_sidebar_min_size,
             find_ytdlp, ytdlp_install_command, youtube_captions, youtube_download_audio,

@@ -121,8 +121,13 @@ pub fn transcribe(path: &Path, context: &WhisperContext, language: Option<&str>,
         let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
-            Err(SymphoniaError::ResetRequired) => break,
-            Err(_) => break,
+            Err(SymphoniaError::IoError(ref error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(error) => return Err(format!("Failed reading “{name}”: {error}")),
         };
         if packet.track_id != track_id {
             continue;
@@ -182,4 +187,45 @@ fn quietest_cut(blocks: &[Vec<f32>]) -> usize {
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quietest_cut_picks_quietest_block_after_min_chunk() {
+        // 80 blocks of 0.25s = 20s (MIN_CHUNK = 15s -> index >= 59).
+        let mut blocks: Vec<Vec<f32>> = vec![vec![0.5; BLOCK]; 80];
+        blocks[10] = vec![0.0; BLOCK]; // before MIN_CHUNK, must be ignored
+        blocks[65] = vec![0.01; BLOCK]; // quietest after MIN_CHUNK
+        assert_eq!(quietest_cut(&blocks), 65);
+    }
+
+    #[test]
+    fn audio_info_reads_synthetic_wav_and_rejects_corrupt_file() {
+        let dir = std::env::temp_dir();
+        let wav_path = dir.join(format!("transcriber-file-info-{}.wav", std::process::id()));
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(&wav_path, spec).unwrap();
+        for _ in 0..(44_100 * 2) {
+            writer.write_sample(0i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let info = audio_info(&wav_path).unwrap();
+        assert_eq!(info.sample_rate, 44_100);
+        assert_eq!(info.channels, 2);
+        assert!((info.duration - 1.0).abs() < 0.01);
+        std::fs::remove_file(wav_path).unwrap();
+
+        let bad_path = dir.join(format!("transcriber-file-bad-{}.wav", std::process::id()));
+        std::fs::write(&bad_path, b"not a valid wav file").unwrap();
+        assert!(audio_info(&bad_path).is_err());
+        std::fs::remove_file(bad_path).unwrap();
+    }
 }

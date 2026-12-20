@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
@@ -117,22 +118,58 @@ pub fn models_folder() -> PathBuf {
     dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("Transcriber").join("Whisper")
 }
 
+/// Validates that a Hugging Face repo and file path are safe for both URLs and local paths.
+pub fn validate_source(source: &ModelSource) -> Result<(), String> {
+    let valid_segment = |segment: &str| -> bool {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let repo = source.repo.trim();
+    let repo_parts: Vec<&str> = repo.split('/').collect();
+    if repo_parts.len() != 2 || !repo_parts.iter().all(|s| valid_segment(s)) {
+        return Err("Enter a Hugging Face repository like “owner/model”.".into());
+    }
+    let file = source.file.trim();
+    if file.is_empty() || file.starts_with('/') || file.ends_with('/') || file.contains('\\') {
+        return Err("Enter a valid model file path inside the Hugging Face repository.".into());
+    }
+    let file_parts: Vec<&str> = file.split('/').collect();
+    if !file_parts.iter().all(|s| valid_segment(s)) {
+        return Err("Enter a valid model file path inside the Hugging Face repository.".into());
+    }
+    Ok(())
+}
+
+/// Where the model is (or will be) stored, after validating `source` against path traversal.
+pub fn local_path_checked(source: &ModelSource) -> Result<PathBuf, String> {
+    validate_source(source)?;
+    let mut path = models_folder().join(source.repo.trim().replace('/', "__"));
+    for part in source.file.trim().split('/') {
+        path.push(part);
+    }
+    Ok(path)
+}
+
 /// Where the model is (or will be) stored.
+#[cfg(test)]
 pub fn local_path(source: &ModelSource) -> PathBuf {
-    models_folder().join(source.repo.replace('/', "__")).join(&source.file)
+    local_path_checked(source).unwrap_or_else(|_| models_folder().join("invalid"))
 }
 
 pub fn is_downloaded(source: &ModelSource) -> bool {
-    local_path(source).is_file()
+    local_path_checked(source).map(|p| p.is_file()).unwrap_or(false)
 }
 
 impl Engine {
     pub fn is_loaded(&self, source: &ModelSource, acceleration: Acceleration) -> bool {
-        self.loaded.lock().unwrap().as_ref().map(|(s, mode, _)| s == source && *mode == acceleration).unwrap_or(false)
+        self.loaded.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            .map(|(s, mode, _)| s == source && *mode == acceleration).unwrap_or(false)
     }
 
     pub fn context(&self) -> Option<Arc<WhisperContext>> {
-        self.loaded.lock().unwrap().as_ref().map(|(_, _, c)| c.clone())
+        self.loaded.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, _, c)| c.clone())
     }
 
     /// Loads a downloaded model (blocking; run it off the main thread).
@@ -140,7 +177,9 @@ impl Engine {
         if self.is_loaded(source, acceleration) {
             return Ok(());
         }
-        let path = local_path(source);
+        let path = local_path_checked(source)?;
+        // Drop the previous model before allocating the next one to avoid a 2x VRAM/RAM spike.
+        *self.loaded.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let mut parameters = WhisperContextParameters::default();
         let use_gpu = cfg!(feature = "vulkan") && acceleration == Acceleration::Auto;
         parameters.use_gpu(use_gpu);
@@ -159,7 +198,7 @@ impl Engine {
             preview: true, should_stop: None,
         });
         // Only one model stays in memory.
-        *self.loaded.lock().unwrap() = Some((source.clone(), acceleration, context));
+        *self.loaded.lock().unwrap_or_else(|e| e.into_inner()) = Some((source.clone(), acceleration, context));
         Ok(())
     }
 }
@@ -167,14 +206,19 @@ impl Engine {
 /// Downloads the model file, reporting progress (0...1). Stops when `cancelled` becomes true.
 pub async fn download(source: &ModelSource, cancelled: Arc<AtomicBool>,
                       progress: impl Fn(f64)) -> Result<(), String> {
-    let target = local_path(source);
+    let target = local_path_checked(source)?;
     if target.is_file() {
         return Ok(());
     }
-    let folder = target.parent().unwrap().to_path_buf();
+    let folder = target.parent().ok_or("Invalid Whisper model folder.")?.to_path_buf();
     tokio::fs::create_dir_all(&folder).await.map_err(|e| e.to_string())?;
-    let url = format!("https://huggingface.co/{}/resolve/main/{}", source.repo, source.file);
-    let response = reqwest::get(&url).await
+    let url = format!("https://huggingface.co/{}/resolve/main/{}", source.repo.trim(), source.file.trim());
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("The Whisper model couldn't be downloaded: {e}"))?;
+    let response = client.get(&url).send().await
         .map_err(|e| format!("The Whisper model couldn't be downloaded: {e}"))?;
     if !response.status().is_success() {
         return Err(format!("The Whisper model couldn't be downloaded (HTTP {}). Check the model in Settings › Speech Recognition.",
@@ -186,26 +230,34 @@ pub async fn download(source: &ModelSource, cancelled: Arc<AtomicBool>,
     let mut received: u64 = 0;
     let mut stream = response.bytes_stream();
     let mut last_report = 0.0;
-    while let Some(chunk) = stream.next().await {
-        if cancelled.load(Ordering::SeqCst) {
-            drop(file);
-            let _ = tokio::fs::remove_file(&partial).await;
-            return Err("cancelled".into());
-        }
-        let chunk = chunk.map_err(|e| format!("The download was interrupted: {e}"))?;
-        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-        received += chunk.len() as u64;
-        if total > 0 {
-            let fraction = received as f64 / total as f64;
-            if fraction - last_report >= 0.005 {
-                last_report = fraction;
-                progress(fraction);
+    let write_result: Result<(), String> = async {
+        while let Some(chunk) = stream.next().await {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err("cancelled".into());
+            }
+            let chunk = chunk.map_err(|e| format!("The download was interrupted: {e}"))?;
+            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            received += chunk.len() as u64;
+            if total > 0 {
+                let fraction = received as f64 / total as f64;
+                if fraction - last_report >= 0.005 {
+                    last_report = fraction;
+                    progress(fraction);
+                }
             }
         }
-    }
-    file.flush().await.map_err(|e| e.to_string())?;
+        file.flush().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }.await;
     drop(file);
-    tokio::fs::rename(&partial, &target).await.map_err(|e| e.to_string())?;
+    if let Err(error) = write_result {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(error);
+    }
+    if let Err(error) = tokio::fs::rename(&partial, &target).await {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(error.to_string());
+    }
     progress(1.0);
     Ok(())
 }
@@ -338,17 +390,27 @@ const HALLUCINATIONS: &[&str] = &[
 fn is_hallucination(text: &str) -> bool {
     let stripped = text.trim();
     // Sound descriptions such as "[Musik]", "(Applaus)" or "[BLANK_AUDIO]".
-    let opens = ['[', '(', '*', '♪'];
-    let closes = [']', ')', '*', '♪'];
-    if stripped.chars().count() >= 2
-        && opens.contains(&stripped.chars().next().unwrap())
-        && closes.contains(&stripped.chars().last().unwrap())
-    {
-        return true;
+    let pairs = [('[', ']'), ('(', ')'), ('*', '*'), ('♪', '♪')];
+    if stripped.chars().count() >= 2 {
+        let first = stripped.chars().next().unwrap();
+        let last = stripped.chars().last().unwrap();
+        if pairs.iter().any(|(open, close)| first == *open && last == *close) {
+            return true;
+        }
     }
     let normalized = stripped.to_lowercase();
     let normalized = normalized.trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace());
-    normalized.is_empty() || HALLUCINATIONS.iter().any(|h| normalized.starts_with(h))
+    if normalized.is_empty() {
+        return true;
+    }
+    HALLUCINATIONS.iter().any(|h| {
+        if let Some(rest) = normalized.strip_prefix(h) {
+            rest.is_empty()
+                || rest.chars().all(|c| c.is_ascii_punctuation() || c.is_ascii_whitespace() || c.is_ascii_digit())
+        } else {
+            false
+        }
+    })
 }
 
 #[cfg(test)]
@@ -361,6 +423,31 @@ mod tests {
         assert!(is_hallucination("(Applaus)"));
         assert!(is_hallucination("Untertitel im Auftrag des ZDF, 2021"));
         assert!(!is_hallucination("Grüezi mitenand."));
+        // Unmatched delimiters and real longer sentences must not be dropped.
+        assert!(!is_hallucination("[Opening note without bracket)"));
+        assert!(!is_hallucination("Thanks for watching the demo, now let's review the roadmap."));
+    }
+
+    #[test]
+    fn validates_model_sources_against_path_traversal() {
+        assert!(validate_source(&ModelSource {
+            repo: "ggerganov/whisper.cpp".into(),
+            file: "ggml-large-v3-turbo-q5_0.bin".into(),
+        }).is_ok());
+        assert!(validate_source(&ModelSource {
+            repo: "org/model".into(),
+            file: "nested/model.bin".into(),
+        }).is_ok());
+        for bad in [
+            ModelSource { repo: "../evil".into(), file: "model.bin".into() },
+            ModelSource { repo: "org/repo/extra".into(), file: "model.bin".into() },
+            ModelSource { repo: "org/repo".into(), file: "../escape.bin".into() },
+            ModelSource { repo: "org/repo".into(), file: "/abs/path.bin".into() },
+            ModelSource { repo: "org/repo".into(), file: "model.bin?download=1".into() },
+            ModelSource { repo: "org/repo".into(), file: r"sub\model.bin".into() },
+        ] {
+            assert!(validate_source(&bad).is_err(), "expected error for {bad:?}");
+        }
     }
 
     /// Needs the default model in %APPDATA%\Transcriber\Whisper: `cargo test -- --ignored`.

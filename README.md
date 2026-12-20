@@ -77,7 +77,7 @@ The installers aren't signed with a code-signing certificate, so Windows doesn't
 Every release file is attested by the GitHub Actions run that built it ([build provenance](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations)). With the [GitHub CLI](https://cli.github.com):
 
 ```powershell
-gh attestation verify Transcriber_1.4.1_x64-setup.exe --repo duck28/transcriber-for-windows
+gh attestation verify Transcriber_1.4.2_x64-setup.exe --repo duck28/transcriber-for-windows
 ```
 
 ## Build from source

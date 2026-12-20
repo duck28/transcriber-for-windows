@@ -152,16 +152,36 @@ pub fn rename_transcript(path: &Path, base: &str) -> Result<String, String> {
     let base = valid_name(base)?;
     let folder = path.parent().ok_or("The transcript can't be renamed.")?;
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let extension = |p: &Path| p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    let siblings: Vec<PathBuf> = std::fs::read_dir(folder).map_err(|e| e.to_string())?.flatten()
+    let original_name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let suffix = |p: &Path| -> Option<String> {
+        let name = p.file_name()?.to_string_lossy();
+        let lower = name.to_lowercase();
+        if lower == format!("{original_name}.speakers.json") {
+            let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+            return Some(format!("{ext}.speakers.json"));
+        }
+        if lower == format!("{stem}.speakers.json") {
+            return Some(".speakers.json".to_string());
+        }
+        if p.file_stem().map(|s| s.to_string_lossy().to_lowercase() == stem).unwrap_or(false) {
+            return Some(p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default());
+        }
+        None
+    };
+    let siblings: Vec<(PathBuf, String)> = std::fs::read_dir(folder).map_err(|e| e.to_string())?.flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file() && !same_path(p, path)
-            && p.file_stem().map(|s| s.to_string_lossy().to_lowercase() == stem).unwrap_or(false))
+        .filter(|p| p.is_file() && !same_path(p, path))
+        .filter_map(|p| suffix(&p).map(|s| (p, s)))
         .collect();
 
+    let primary_ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let taken = |candidate: &str| {
-        std::iter::once(path).chain(siblings.iter().map(|p| p.as_path())).any(|p| {
-            let target = folder.join(format!("{candidate}{}", extension(p)));
+        let primary_target = folder.join(format!("{candidate}{primary_ext}"));
+        if primary_target.exists() && !same_path(&primary_target, path) {
+            return true;
+        }
+        siblings.iter().any(|(p, ext)| {
+            let target = folder.join(format!("{candidate}{ext}"));
             target.exists() && !same_path(&target, p)
         })
     };
@@ -172,11 +192,11 @@ pub fn rename_transcript(path: &Path, base: &str) -> Result<String, String> {
         number += 1;
     }
 
-    let target = folder.join(format!("{new_base}{}", extension(path)));
+    let target = folder.join(format!("{new_base}{primary_ext}"));
     std::fs::rename(path, &target).map_err(|e| e.to_string())?;
-    for sibling in &siblings {
+    for (sibling, ext) in &siblings {
         // Audio that is still being recorded is locked; it keeps its name.
-        let _ = std::fs::rename(sibling, folder.join(format!("{new_base}{}", extension(sibling))));
+        let _ = std::fs::rename(sibling, folder.join(format!("{new_base}{ext}")));
     }
     Ok(target.to_string_lossy().to_string())
 }
@@ -193,15 +213,18 @@ mod tests {
     }
 
     #[test]
-    fn renames_a_transcript_with_its_subtitles() {
+    fn renames_a_transcript_with_its_subtitles_and_speakers_json() {
         let folder = temp_folder("rename");
         std::fs::write(folder.join("Talk.txt"), "text").unwrap();
         std::fs::write(folder.join("Talk.srt"), "subs").unwrap();
+        std::fs::write(folder.join("Talk.txt.speakers.json"), "{}").unwrap();
         std::fs::write(folder.join("Meeting.txt"), "taken").unwrap();
         let renamed = rename_transcript(&folder.join("Talk.txt"), "Meeting").unwrap();
         assert_eq!(PathBuf::from(renamed), folder.join("Meeting 2.txt"));
         assert!(folder.join("Meeting 2.srt").is_file());
+        assert!(folder.join("Meeting 2.txt.speakers.json").is_file());
         assert!(!folder.join("Talk.srt").exists());
+        assert!(!folder.join("Talk.txt.speakers.json").exists());
         std::fs::remove_dir_all(folder).unwrap();
     }
 

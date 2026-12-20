@@ -7,12 +7,25 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 use tauri::State;
 
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
+
+fn http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|e| e.to_string())
+    }).as_ref().map_err(Clone::clone)
+}
 
 #[derive(Default)]
 pub struct AIState {
@@ -90,11 +103,9 @@ async fn call(client: &reqwest::Client, base: &reqwest::Url, path: &str, body: O
 
 async fn perform(request: AIRequest) -> Result<Value, String> {
     let endpoint = local_endpoint(&request.endpoint)?;
-    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(4)).timeout(Duration::from_secs(600))
-        .build().map_err(|e| e.to_string())?;
+    let client = http_client()?;
     if request.operation == "models" {
-        let result = call(&client, &endpoint, "api/tags", None).await?;
+        let result = call(client, &endpoint, "api/tags", None).await?;
         let models: Vec<Value> = result.get("models").and_then(Value::as_array).ok_or("Ollama's model list is invalid.")?
             .iter().filter(|model| !is_remote(model))
             .filter(|model| model.get("name").and_then(Value::as_str).is_some_and(|name| !name.ends_with(":cloud")))
@@ -106,22 +117,22 @@ async fn perform(request: AIRequest) -> Result<Value, String> {
     if model.is_empty() { return Err("Choose an installed local model in Settings › Local AI.".into()); }
     if model.ends_with(":cloud") || model.contains("://") { return Err("Cloud models are unavailable. Choose an installed local model.".into()); }
     // Verify before sending any transcript text; a locally listed tag can be a cloud alias.
-    let metadata = call(&client, &endpoint, "api/show", Some(json!({"model": model}))).await?;
+    let metadata = call(client, &endpoint, "api/show", Some(json!({"model": model}))).await?;
     if !local_weights(&metadata) { return Err("This model has no verified local weights. Choose a downloaded local Ollama model.".into()); }
+    let keep_alive = if request.keep_alive.as_deref() == Some("2m") { "2m" } else { "0" };
     let body = if request.operation == "chat" {
         if !request.messages.is_array() || request.messages.to_string().len() > 100_000 || !request.format.is_object() {
             return Err("The AI prompt is invalid or too large. Try a smaller transcript selection.".into());
         }
         json!({"model": model, "messages": request.messages, "format": request.format,
-            "stream": false, "think": false, "keep_alive": "0", "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 8192}})
+            "stream": false, "think": false, "keep_alive": keep_alive, "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 8192}})
     } else {
         if request.input.is_empty() || request.input.len() > 32 || request.input.iter().map(String::len).sum::<usize>() > 100_000 {
             return Err("The embedding batch is empty or too large.".into());
         }
-        let keep_alive = if request.keep_alive.as_deref() == Some("2m") { "2m" } else { "0" };
         json!({"model": model, "input": request.input, "truncate": false, "keep_alive": keep_alive})
     };
-    call(&client, &endpoint, if request.operation == "chat" { "api/chat" } else { "api/embed" }, Some(body)).await
+    call(client, &endpoint, if request.operation == "chat" { "api/chat" } else { "api/embed" }, Some(body)).await
 }
 
 #[tauri::command]
@@ -160,6 +171,33 @@ pub fn ai_cancel_request(request_id: String, state: State<'_, AIState>) {
 #[serde(rename_all = "camelCase")]
 pub struct LibraryDocument { path: String, title: String, text: String, modified: u64 }
 
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
+fn read_text_lossy_utf(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if let Ok(text) = String::from_utf8(bytes.clone()) {
+        return Some(text);
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() % 2 == 0 {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16(&units).ok();
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() % 2 == 0 {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return String::from_utf16(&units).ok();
+    }
+    None
+}
+
 fn read_library(folder: &Path) -> Result<Vec<LibraryDocument>, String> {
     let root = folder.canonicalize().map_err(|_| "The transcript folder could not be opened.".to_string())?;
     if !root.is_dir() { return Err("Choose a transcript folder.".into()); }
@@ -176,18 +214,21 @@ fn read_library(folder: &Path) -> Result<Vec<LibraryDocument>, String> {
             let path = entry.path();
             let canonical = match path.canonicalize() { Ok(path) if path.starts_with(&root) => path, _ => continue };
             if kind.is_dir() { pending.push(canonical); continue; }
-            if !kind.is_file() || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) { continue; }
-            let metadata = entry.metadata().map_err(|e| e.to_string())?;
-            if metadata.len() > 2 * 1024 * 1024 { return Err(format!("{} is too large for local library search.", path.display())); }
+            let supported = path.extension().and_then(|e| e.to_str())
+                .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "txt" | "text" | "md" | "markdown"));
+            if !kind.is_file() || !supported { continue; }
+            let Ok(metadata) = entry.metadata() else { continue };
+            // Skip oversized or non-text files instead of failing the entire library search.
+            if metadata.len() > 2 * 1024 * 1024 { continue; }
+            let Some(text) = read_text_lossy_utf(&canonical) else { continue };
+            if text.trim().is_empty() { continue; }
             bytes += metadata.len();
             if bytes > 10 * 1024 * 1024 || documents.len() >= 500 {
                 return Err("Search supports up to 500 transcripts / 10 MB. Choose a smaller folder.".into());
             }
-            let text = std::fs::read_to_string(&canonical).map_err(|_| format!("{} is not a UTF-8 transcript.", path.display()))?;
-            if text.trim().is_empty() { continue; }
             documents.push(LibraryDocument {
                 title: path.file_stem().unwrap_or_default().to_string_lossy().to_string(),
-                path: canonical.to_string_lossy().to_string(), text,
+                path: strip_verbatim_prefix(&canonical), text,
                 modified: metadata.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|t| t.as_millis() as u64).unwrap_or(0),
             });
         }
@@ -292,17 +333,43 @@ mod tests {
             std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
         std::fs::create_dir_all(temporary.join("nested")).unwrap();
         std::fs::write(temporary.join("nested/meeting.txt"), "[00:05] Approved the release.").unwrap();
+        std::fs::write(temporary.join("notes.md"), "[00:12] Markdown transcript.").unwrap();
         std::fs::write(temporary.join("audio.wav"), [0, 1, 2]).unwrap();
         std::fs::write(temporary.join("empty.txt"), " ").unwrap();
+        // Oversized (>2 MB) and invalid binary .txt files should be skipped without failing the scan.
+        std::fs::write(temporary.join("huge.txt"), vec![b'a'; 2 * 1024 * 1024 + 10]).unwrap();
+        std::fs::write(temporary.join("corrupt.txt"), [0xFF, 0xFE, 0x00, 0xD8, 0x00]).unwrap();
         let result = read_library(&temporary).unwrap();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].title, "meeting");
-        assert_eq!(result[0].text, "[00:05] Approved the release.");
-        assert!(Path::new(&result[0].path).starts_with(temporary.canonicalize().unwrap()));
+        assert_eq!(result.len(), 2);
+        let titles: Vec<&str> = result.iter().map(|d| d.title.as_str()).collect();
+        assert!(titles.contains(&"meeting"));
+        assert!(titles.contains(&"notes"));
+        assert!(!result[0].path.starts_with(r"\\?\"));
         // Verify the generated absolute cleanup target stays inside the system temporary folder.
         let cleanup = temporary.canonicalize().unwrap();
         assert!(cleanup.starts_with(std::env::temp_dir().canonicalize().unwrap()));
         assert!(cleanup.file_name().unwrap().to_string_lossy().starts_with("transcriber-ai-test-"));
         std::fs::remove_dir_all(cleanup).unwrap();
+    }
+
+    #[tokio::test]
+    async fn chat_honors_keep_alive_for_multibatch_requests() {
+        let (endpoint, task) = server(vec![
+            json!({"model_info": {"general.architecture": "llama"}}),
+            json!({"message": {"content": "{\"summary\":[]}"}, "done": true}),
+        ]);
+        let mut req = chat_request(endpoint);
+        req.keep_alive = Some("2m".into());
+        let _ = perform(req).await.unwrap();
+        let requests = task.join().unwrap();
+        let payload: Value = serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(payload["keep_alive"], "2m");
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_removes_windows_extended_prefixes() {
+        assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\C:\Users\Demo\a.txt")), r"C:\Users\Demo\a.txt");
+        assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\a.txt")), r"\\server\share\a.txt");
+        assert_eq!(strip_verbatim_prefix(Path::new("/tmp/a.txt")), "/tmp/a.txt");
     }
 }

@@ -68,17 +68,21 @@ impl LiveSession {
         let parameters = Arc::new(parameters);
         let speech_level = parameters.speech_level;
         let phrase = Arc::new(Mutex::new(Phrase::default()));
-        let recorder = Arc::new(Mutex::new(record_path.map(AudioRecorder::new)));
+        let pad_silence = source == audio::SYSTEM_AUDIO_SOURCE_ID;
+        let recorder = Arc::new(Mutex::new(
+            record_path.map(|path| AudioRecorder::new_with_silence_padding(path, pad_silence)),
+        ));
         let stopping = Arc::new(AtomicBool::new(false));
 
         let capture_phrase = phrase.clone();
         let capture_recorder = recorder.clone();
-        let capture = Capture::start(source, Box::new(move |speech, raw, rate, channels| {
-            if let Some(recorder) = capture_recorder.lock().unwrap().as_ref() {
+        let error_app = app.clone();
+        let capture = Capture::start_with_error(source, Box::new(move |speech, raw, rate, channels| {
+            if let Some(recorder) = capture_recorder.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 recorder.append(raw, rate, channels);
             }
             let level = audio::rms(speech);
-            let mut p = capture_phrase.lock().unwrap();
+            let mut p = capture_phrase.lock().unwrap_or_else(|e| e.into_inner());
             p.peak = p.peak.max(level);
             if level >= speech_level {
                 p.heard_speech = true;
@@ -94,6 +98,8 @@ impl LiveSession {
                 let excess = p.samples.len() - SPEECH_RATE as usize / 2;
                 p.drop_first(excess);
             }
+        }), Box::new(move |error| {
+            let _ = error_app.emit("live-error", error);
         }))?;
 
         // The meter runs on its own thread, so it keeps moving while the worker is busy recognizing.
@@ -102,7 +108,7 @@ impl LiveSession {
         let meter_stopping = stopping.clone();
         let meter = std::thread::spawn(move || {
             while !meter_stopping.load(Ordering::SeqCst) {
-                let peak = std::mem::take(&mut meter_phrase.lock().unwrap().peak);
+                let peak = std::mem::take(&mut meter_phrase.lock().unwrap_or_else(|e| e.into_inner()).peak);
                 let _ = meter_app.emit("live-level", peak);
                 std::thread::sleep(METER_INTERVAL);
             }
@@ -122,7 +128,7 @@ impl LiveSession {
         if let Some(mut capture) = self.capture.take() {
             capture.stop();
         }
-        let recorder_error = self.recorder.lock().unwrap().take().and_then(|mut r| r.finish());
+        let recorder_error = self.recorder.lock().unwrap_or_else(|e| e.into_inner()).take().and_then(|mut r| r.finish());
         self.stopping.store(true, Ordering::SeqCst);
         if let Some(meter) = self.meter.take() {
             let _ = meter.join();
@@ -163,7 +169,7 @@ impl Worker {
             }
 
             let (pause, too_long) = {
-                let p = self.phrase.lock().unwrap();
+                let p = self.phrase.lock().unwrap_or_else(|e| e.into_inner());
                 (p.pause_detected(&self.parameters), p.too_long(&self.parameters))
             };
             if pause {
@@ -185,7 +191,7 @@ impl Worker {
 
     /// Where to split an overlong phrase: after the quietest block of its last `CUT_WINDOW` seconds.
     fn quietest_cut(&self) -> usize {
-        let p = self.phrase.lock().unwrap();
+        let p = self.phrase.lock().unwrap_or_else(|e| e.into_inner());
         let earliest = p.samples.len().saturating_sub((CUT_WINDOW * RATE) as usize);
         p.blocks.iter().filter(|b| b.0 >= earliest)
             .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
@@ -196,7 +202,7 @@ impl Worker {
     /// Ends the current phrase after `cut` samples (all of them if None); the rest starts the next phrase.
     fn cut_phrase(&mut self, cut: Option<usize>) {
         let (audio, speech_end) = {
-            let mut p = self.phrase.lock().unwrap();
+            let mut p = self.phrase.lock().unwrap_or_else(|e| e.into_inner());
             let end = cut.unwrap_or(p.samples.len()).min(p.samples.len());
             let audio = if p.heard_speech { Some(p.samples[..end].to_vec()) } else { None };
             let speech_end = if cut.is_none() { p.samples.len() - p.silent_samples.min(p.samples.len()) } else { end };
@@ -232,15 +238,21 @@ impl Worker {
     }
 
     fn recognize_final(&mut self, audio: Vec<f32>) {
-        if let Ok(Some(result)) = whisper::transcribe(&self.context, &audio, &self.options(false, None)) {
-            let _ = self.app.emit("live-final", result.text);
+        match whisper::transcribe(&self.context, &audio, &self.options(false, None)) {
+            Ok(Some(result)) => {
+                let _ = self.app.emit("live-final", result.text);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = self.app.emit("live-error", format!("Live transcription error: {error}"));
+            }
         }
     }
 
     /// Recognizes the current phrase again if enough new audio arrived. Returns whether it did any work.
     fn refresh_preview(&mut self) -> bool {
         let audio = {
-            let p = self.phrase.lock().unwrap();
+            let p = self.phrase.lock().unwrap_or_else(|e| e.into_inner());
             if !p.heard_speech { return false; }
             p.samples.clone()
         };
@@ -255,7 +267,7 @@ impl Worker {
         let aborted = Arc::new(AtomicBool::new(false));
         let flag = aborted.clone();
         let should_stop: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-            let p = phrase.lock().unwrap();
+            let p = phrase.lock().unwrap_or_else(|e| e.into_inner());
             let stop = stopping.load(Ordering::SeqCst) || p.pause_detected(&parameters) || p.too_long(&parameters);
             if stop { flag.store(true, Ordering::SeqCst); }
             stop

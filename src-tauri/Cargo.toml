@@ -1,6 +1,6 @@
 [package]
 name = "transcriber"
-version = "1.4.1"
+version = "1.4.2"
 description = "Transcriber for Windows: on-device transcription"
 edition = "2021"
 

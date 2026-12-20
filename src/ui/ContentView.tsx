@@ -36,15 +36,15 @@ export function ContentView() {
     const rows = segments.map((segment) => (
       <SegmentRow key={segment.id} id={`segment-${segment.id}`} timestamp={model.timestamp(segment)} text={segment.text} />
     ));
-    if (!isOpenedText || rows.length <= 100) return rows;
+    if (rows.length <= 100) return rows;
     const groups = [];
     for (let index = 0; index < rows.length; index += 100) {
       groups.push(<div key={index} className="transcript-row-group">{rows.slice(index, index + 100)}</div>);
     }
     return groups;
-  }, [segments, model.transcriptID, model, isOpenedText]);
+  }, [segments, model.transcriptID, model]);
 
-  useKeyboardShortcuts(model);
+  useKeyboardShortcuts(model, showsAI);
   useFileDrop(model, setDropTargeted);
 
   const pane = useSidebarPane(showsSidebar, windowElement, content);
@@ -133,7 +133,11 @@ export function ContentView() {
       {model.showYouTubeImport && <YouTubeImportSheet />}
       {model.showSettings && <SettingsView />}
       <LocalAISheet open={showsAI} onClose={() => setShowsAI(false)} onSource={(source) => {
-        if (source.path) { void backend.openPath(source.path).catch(() => {}); return; }
+        if (source.path) {
+          setShowsAI(false);
+          void model.openTextTranscript(source.path);
+          return;
+        }
         followsNewText.current = false;
         setScrolledBack(true);
         setShowsAI(false);
@@ -468,10 +472,10 @@ function useElapsed(start: number | null) {
 // MARK: - Keyboard and drop
 
 /** The Mac app's menu commands, with Ctrl in place of ⌘. */
-function useKeyboardShortcuts(model: TranscriptionModel) {
+function useKeyboardShortcuts(model: TranscriptionModel, showsAI: boolean) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!e.ctrlKey || e.altKey || model.dialog || model.showYouTubeImport || model.showSettings) return;
+      if (!e.ctrlKey || e.altKey || model.dialog || model.showYouTubeImport || model.showSettings || showsAI) return;
       const key = e.key.toLowerCase();
       const run = (action: () => void) => {
         e.preventDefault();
@@ -497,7 +501,7 @@ function useKeyboardShortcuts(model: TranscriptionModel) {
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [model]);
+  }, [model, showsAI]);
 }
 
 /** Dropping an audio or video file on the window transcribes it. */

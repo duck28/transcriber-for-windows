@@ -173,25 +173,46 @@ async fn run(tool: &Tool, arguments: Vec<String>, cancelled: Arc<AtomicBool>,
     let mut stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
 
+    const MAX_STDOUT: usize = 4 * 1024 * 1024;
+    const MAX_STDERR: usize = 1024 * 1024;
     let error_task = tokio::spawn(async move {
-        let mut text = String::new();
+        let mut bytes = Vec::new();
         let mut reader = BufReader::new(stderr);
-        let _ = reader.read_to_string(&mut text).await;
-        text
+        let mut buf = [0u8; 4096];
+        while let Ok(count) = reader.read(&mut buf).await {
+            if count == 0 { break; }
+            let remaining = MAX_STDERR.saturating_sub(bytes.len());
+            if remaining > 0 {
+                bytes.extend_from_slice(&buf[..count.min(remaining)]);
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
     });
     let mut output = Vec::new();
     let mut buffer = [0u8; 4096];
     let mut partial = String::new();
     loop {
         if cancelled.load(Ordering::SeqCst) {
+            #[cfg(windows)]
+            if let Some(pid) = child.id() {
+                let mut kill = std::process::Command::new("taskkill");
+                kill.args(["/PID", &pid.to_string(), "/T", "/F"]);
+                use std::os::windows::process::CommandExt;
+                kill.creation_flags(0x0800_0000);
+                let _ = kill.status();
+            }
             let _ = child.kill().await;
+            error_task.abort();
             return Err("cancelled".into());
         }
         let read = tokio::time::timeout(std::time::Duration::from_millis(100), stdout.read(&mut buffer)).await;
         let Ok(read) = read else { continue };
         let count = read.map_err(|e| e.to_string())?;
         if count == 0 { break; }
-        output.extend_from_slice(&buffer[..count]);
+        let remaining = MAX_STDOUT.saturating_sub(output.len());
+        if remaining > 0 {
+            output.extend_from_slice(&buffer[..count.min(remaining)]);
+        }
         // yt-dlp ends progress lines with \r or \n.
         partial.push_str(&String::from_utf8_lossy(&buffer[..count]));
         let mut parts: Vec<String> = partial.split(['\r', '\n']).map(String::from).collect();
@@ -229,6 +250,7 @@ pub async fn captions(tool: &Tool, video: &str, language_code: &str, directory: 
         "--sub-format".into(), "json3".into(),
         "--print".into(), "TITLE:%(title)s".into(),
         "-o".into(), directory.join("captions.%(ext)s").to_string_lossy().to_string(),
+        "--".into(),
         video.into(),
     ], cancelled, |_| {}).await?;
 
@@ -262,6 +284,7 @@ pub async fn download_audio(tool: &Tool, video: &str, directory: &Path, cancelle
         "-f".into(), "bestaudio[ext=m4a]/best[ext=mp4]/bestaudio".into(),
         "--print".into(), "TITLE:%(title)s".into(),
         "-o".into(), directory.join("audio.%(ext)s").to_string_lossy().to_string(),
+        "--".into(),
         video.into(),
     ], cancelled, |line| {
         if line.starts_with("[download]") {

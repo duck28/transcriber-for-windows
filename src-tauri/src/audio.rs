@@ -5,6 +5,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::Serialize;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 pub const SPEECH_RATE: u32 = 16_000;
 pub const SYSTEM_AUDIO_SOURCE_ID: &str = "system";
@@ -40,7 +41,8 @@ pub struct Capture {
 
 impl Capture {
     /// Starts capturing `source` (`SYSTEM_AUDIO_SOURCE_ID` or an input device's uid).
-    pub fn start(source: &str, mut on_audio: OnAudio) -> Result<Capture, String> {
+    pub fn start_with_error(source: &str, mut on_audio: OnAudio,
+                            on_error: Box<dyn Fn(String) + Send + Sync>) -> Result<Capture, String> {
         let source = source.to_string();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
@@ -72,7 +74,7 @@ impl Capture {
                     let speech = converter.convert(interleaved);
                     on_audio(&speech, interleaved, rate, channels);
                 };
-                let error = |e: cpal::Error| eprintln!("audio stream error: {e}");
+                let error = move |e: cpal::Error| on_error(format!("Audio stream error: {e}"));
                 let stream_config = config.config();
                 let stream = match config.sample_format() {
                     cpal::SampleFormat::F32 => device.build_input_stream::<f32, _, _>(
@@ -142,8 +144,9 @@ pub struct SpeechConverter {
     step: f64,
     /// Box filter against aliasing when downsampling.
     window: Vec<f32>,
-    window_sum: f32,
+    window_sum: f64,
     window_index: usize,
+    frames_since_resum: usize,
     /// Position of the next output sample, in input samples after `previous`.
     position: f64,
     previous: f32,
@@ -159,6 +162,7 @@ impl SpeechConverter {
             window: vec![0.0; taps],
             window_sum: 0.0,
             window_index: 0,
+            frames_since_resum: 0,
             position: 0.0,
             previous: 0.0,
         }
@@ -168,11 +172,16 @@ impl SpeechConverter {
         let mut output = Vec::with_capacity((interleaved.len() as f64 / self.channels as f64 / self.step) as usize + 2);
         for frame in interleaved.chunks(self.channels) {
             let mono = frame.iter().sum::<f32>() / frame.len() as f32;
-            // Moving average over `taps` samples.
-            self.window_sum += mono - self.window[self.window_index];
+            // Moving average over `taps` samples, periodically resynced to avoid floating-point DC drift.
+            self.window_sum += mono as f64 - self.window[self.window_index] as f64;
             self.window[self.window_index] = mono;
             self.window_index = (self.window_index + 1) % self.window.len();
-            let current = self.window_sum / self.window.len() as f32;
+            self.frames_since_resum += 1;
+            if self.frames_since_resum >= 4096 {
+                self.window_sum = self.window.iter().map(|&s| s as f64).sum();
+                self.frames_since_resum = 0;
+            }
+            let current = (self.window_sum / self.window.len() as f64) as f32;
             // Linear interpolation between the previous and the current (filtered) sample.
             while self.position <= 1.0 {
                 let t = self.position as f32;
@@ -201,26 +210,52 @@ pub struct AudioRecorder {
 }
 
 impl AudioRecorder {
+    #[cfg(test)]
     pub fn new(path: std::path::PathBuf) -> Self {
+        Self::new_with_silence_padding(path, false)
+    }
+
+    pub fn new_with_silence_padding(path: std::path::PathBuf, pad_silence: bool) -> Self {
         let (sender, receiver) = mpsc::channel::<(Vec<f32>, u32, u16)>();
         let thread = std::thread::spawn(move || {
-            let mut writer: Option<(hound::WavWriter<std::io::BufWriter<std::fs::File>>, usize)> = None;
+            let mut writer: Option<(hound::WavWriter<std::io::BufWriter<std::fs::File>>, usize, u32)> = None;
+            let mut last_chunk_end: Option<Instant> = None;
             for (samples, rate, channels) in receiver {
+                let safe_channels = channels.max(1);
+                let safe_rate = rate.max(1);
                 if writer.is_none() {
-                    let kept = channels.min(2);
+                    let kept = safe_channels.min(2);
                     let spec = hound::WavSpec {
                         channels: kept,
-                        sample_rate: rate,
+                        sample_rate: safe_rate,
                         bits_per_sample: 16,
                         sample_format: hound::SampleFormat::Int,
                     };
                     match hound::WavWriter::create(&path, spec) {
-                        Ok(w) => writer = Some((w, channels as usize)),
+                        Ok(w) => writer = Some((w, safe_channels as usize, safe_rate)),
                         Err(e) => return Some(e.to_string()),
                     }
                 }
-                let (w, input_channels) = writer.as_mut().unwrap();
+                let (w, input_channels, writer_rate) = writer.as_mut().unwrap();
                 let kept = (*input_channels).min(2);
+                let frames = samples.len() / (*input_channels).max(1);
+                let chunk_duration = Duration::from_secs_f64(frames as f64 / *writer_rate as f64);
+                let now = Instant::now();
+                if pad_silence {
+                    if let Some(prev_end) = last_chunk_end {
+                        let elapsed = now.saturating_duration_since(prev_end);
+                        if elapsed > chunk_duration + Duration::from_millis(250) {
+                            let gap_secs = (elapsed - chunk_duration).as_secs_f64().min(600.0);
+                            let silent_frames = (gap_secs * *writer_rate as f64) as usize;
+                            for _ in 0..(silent_frames * kept) {
+                                if let Err(e) = w.write_sample(0i16) {
+                                    return Some(e.to_string());
+                                }
+                            }
+                        }
+                    }
+                    last_chunk_end = Some(now);
+                }
                 for frame in samples.chunks(*input_channels) {
                     for channel in 0..kept {
                         let value = if *input_channels > 2 && kept == 2 {
@@ -235,7 +270,7 @@ impl AudioRecorder {
                     }
                 }
             }
-            if let Some((w, _)) = writer {
+            if let Some((w, _, _)) = writer {
                 if let Err(e) = w.finalize() {
                     return Some(e.to_string());
                 }
@@ -285,5 +320,35 @@ mod tests {
             drop(recording);
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn speech_converter_does_not_drift_over_long_sessions() {
+        let mut converter = SpeechConverter::new(48_000, 2);
+        let mut block = Vec::with_capacity(480 * 2);
+        for i in 0..480 {
+            let v = if i % 2 == 0 { 0.37f32 } else { -0.37f32 };
+            block.push(v);
+            block.push(v);
+        }
+        // Feed ~240,000 frames (5 seconds of high-frequency zero-mean signal), then silence.
+        for _ in 0..500 {
+            let _ = converter.convert(&block);
+        }
+        let silence = vec![0.0f32; 4800 * 2];
+        let out = converter.convert(&silence);
+        assert!(rms(&out[100..]) < 1e-6, "unexpected DC drift: {}", rms(&out[100..]));
+    }
+
+    #[test]
+    fn audio_recorder_handles_zero_channels_without_panicking() {
+        let path = std::env::temp_dir().join(format!("transcriber-zero-ch-{}.wav", std::process::id()));
+        let mut recorder = AudioRecorder::new(path.clone());
+        recorder.append(&[0.1, 0.2, 0.3], 16_000, 0);
+        assert_eq!(recorder.finish(), None);
+        let recording = hound::WavReader::open(&path).unwrap();
+        assert_eq!(recording.spec().channels, 1);
+        drop(recording);
+        std::fs::remove_file(path).unwrap();
     }
 }

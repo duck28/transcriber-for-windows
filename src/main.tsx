@@ -39,5 +39,5 @@ root.render(<StrictMode><ContentView /></StrictMode>);
 
 // No browser context menu (Reload, Inspect…) except where the app offers its own.
 document.addEventListener("contextmenu", (e) => {
-  if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
+  if (!(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) e.preventDefault();
 });

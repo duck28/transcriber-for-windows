@@ -5,11 +5,17 @@ import {
   type AISource, type AISegment, type LocalModel,
 } from "../model/ai";
 import { backend, isTauri } from "../model/backend";
-import { useModel } from "../model/TranscriptionModel";
+import { TranscriptionModel, useModel } from "../model/TranscriptionModel";
 
 type Tab = "notes" | "ask" | "rewrite" | "speakers";
 interface SpeakerTurn { start: number; end: number; speaker: string }
-const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+const clock = (seconds: number) => {
+  const total = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor(total / 60) % 60;
+  const s = String(total % 60).padStart(2, "0");
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${s}` : `${m}:${s}`;
+};
 
 /** AI always produces a separate, editable document; recognition text stays intact. */
 export function LocalAISheet({ open, onClose, onSource }: { open: boolean; onClose: () => void; onSource: (source: AISource) => void }) {
@@ -27,9 +33,15 @@ export function LocalAISheet({ open, onClose, onSource }: { open: boolean; onClo
   const [busy, setBusy] = useState(false);
   const [connectionOpen, setConnectionOpen] = useState(false);
   const hasOpened = useRef(false);
-  const [audioPath, setAudioPath] = useState(model.source.kind === "file" || model.source.kind === "narration" ? model.source.path : "");
+  const defaultAudioPath = () => {
+    if (model.source.kind === "file" || model.source.kind === "narration") return model.source.path;
+    if (model.source.kind === "live" && model.lastRecordedAudioPath) return model.lastRecordedAudioPath;
+    return "";
+  };
+  const [audioPath, setAudioPath] = useState(defaultAudioPath);
   const [turns, setTurns] = useState<SpeakerTurn[]>([]);
   const [speakerNames, setSpeakerNames] = useState<Record<string, string>>({});
+  const speakersEditedManually = useRef(false);
   const documents = useRef<Partial<Record<Tab, { draft: string; sources: AISource[] }>>>({});
   const controller = useRef<AbortController | null>(null);
   const speakerRequest = useRef<string | null>(null);
@@ -64,8 +76,16 @@ export function LocalAISheet({ open, onClose, onSource }: { open: boolean; onClo
     cancel();
     documents.current = {};
     setDraft(""); setSources([]); setTurns([]); setSpeakerNames({}); setError("");
-    setAudioPath(model.source.kind === "file" || model.source.kind === "narration" ? model.source.path : "");
+    speakersEditedManually.current = false;
+    setAudioPath(defaultAudioPath());
   }, [model.transcriptID]);
+
+  useEffect(() => {
+    if (open && !audioPath) {
+      const candidate = defaultAudioPath();
+      if (candidate) setAudioPath(candidate);
+    }
+  }, [open, model.lastRecordedAudioPath]);
 
   const run = async (task: (signal: AbortSignal) => Promise<void>) => {
     const active = new AbortController();
@@ -131,6 +151,7 @@ export function LocalAISheet({ open, onClose, onSource }: { open: boolean; onClo
     } finally { if (speakerRequest.current === requestId) speakerRequest.current = null; }
     if (signal.aborted) return;
     setTurns(result.segments); setSpeakerNames({});
+    speakersEditedManually.current = false;
     setDraft(speakerTranscript(result.segments, {}));
     setMessage(`${new Set(result.segments.map((turn) => turn.speaker)).size} speakers found. Labels are estimates; review the timing and names.`);
   });
@@ -151,11 +172,15 @@ export function LocalAISheet({ open, onClose, onSource }: { open: boolean; onClo
 
   const save = () => void run(async () => {
     const suffix = tab === "notes" ? "notes" : tab === "ask" ? "answer" : tab === "speakers" ? "speakers" : rewriteMode;
-    const path = await backend.saveDialog({ defaultPath: `${model.title || "Transcript"}-${suffix}.txt`, filters: [{ name: "Text", extensions: ["txt"] }] });
+    const baseName = TranscriptionModel.fileName(model.title || "Transcript");
+    const path = await backend.saveDialog({ defaultPath: `${model.saveFolder}\\${baseName}-${suffix}.txt`, filters: [{ name: "Text", extensions: ["txt"] }] });
     if (!path) return;
     const samePath = (value: string) => value.replace(/\//g, "\\").toLowerCase();
-    if (model.savedPath && samePath(path) === samePath(model.savedPath)) throw new Error("Choose a separate file to keep the original transcript.");
-    await backend.writeText(path, draft);
+    const openedPath = model.source.kind === "text" ? model.source.path : null;
+    if ((model.savedPath && samePath(path) === samePath(model.savedPath)) || (openedPath && samePath(path) === samePath(openedPath))) {
+      throw new Error("Choose a separate file to keep the original transcript.");
+    }
+    await backend.writeText(path, draft.replace(/\r?\n/g, "\r\n"));
     if (tab === "speakers" && turns.length) await backend.writeText(`${path}.speakers.json`, JSON.stringify({ version: 1, segments: turns, names: speakerNames }, null, 2));
     setMessage("Saved.");
   });
@@ -214,10 +239,21 @@ export function LocalAISheet({ open, onClose, onSource }: { open: boolean; onClo
         <label>Local speaker models<div className="ai-inline"><input aria-label="Local speaker models" value={settings.diarizationModelFolder} onChange={(e) => model.set("diarizationModelFolder", e.target.value)} placeholder="Folder containing segmentation.onnx and embedding.onnx" disabled={busy} /><button className="glass-button" disabled={busy} onClick={async () => { const path = await backend.chooseFolder(settings.diarizationModelFolder); if (path) model.set("diarizationModelFolder", path); }}>Choose…</button></div></label>
         <label>Number of speakers (0 = automatic)<input type="number" min={0} max={32} value={settings.diarizationSpeakers} disabled={busy} onChange={(e) => model.set("diarizationSpeakers", Math.max(0, Math.min(32, Math.floor(Number(e.target.value) || 0))))} /></label>
         <span className="caption secondary">Requires Python packages sherpa-onnx, numpy, soundfile and local ONNX models. M4A/video also needs FFmpeg. See README for setup.</span>
-        {turns.length > 0 && <div className="ai-speaker-names">{[...new Set(turns.map((s) => s.speaker))].map((speaker) => <label key={speaker}>{speaker}<input value={speakerNames[speaker] ?? speaker} onChange={(e) => { const names = { ...speakerNames, [speaker]: e.target.value }; setSpeakerNames(names); setDraft(speakerTranscript(turns, names)); }} /></label>)}</div>}
+        {turns.length > 0 && <div className="ai-speaker-names">{[...new Set(turns.map((s) => s.speaker))].map((speaker) => <label key={speaker}>{speaker}<input value={speakerNames[speaker] ?? speaker} onChange={(e) => {
+          const previousName = speakerNames[speaker] || speaker;
+          const nextName = e.target.value;
+          const names = { ...speakerNames, [speaker]: nextName };
+          setSpeakerNames(names);
+          if (speakersEditedManually.current) {
+            const escaped = previousName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            setDraft((current) => current.replace(new RegExp(`(\\[[^\\]]+\\]\\s+)${escaped}(:)`, "g"), `$1${nextName || speaker}$2`));
+          } else {
+            setDraft(speakerTranscript(turns, names));
+          }
+        }} /></label>)}</div>}
       </div>}
       {error && <p role="alert" className="ai-error">{error}</p>}
-      {draft && <><label className="ai-result-label">Editable result<textarea className="ai-result" value={draft} onChange={(e) => setDraft(e.target.value)} disabled={busy} spellCheck /></label>
+      {draft && <><label className="ai-result-label">Editable result<textarea className="ai-result" value={draft} onChange={(e) => { if (tab === "speakers") speakersEditedManually.current = true; setDraft(e.target.value); }} disabled={busy} spellCheck /></label>
         {uniqueSources.length > 0 && <div className="ai-sources" aria-label="Transcript references">{uniqueSources.map((source) => <button className="glass-button small" key={`${source.path}:${source.segmentId}`} title={source.text} onClick={() => onSource(source)}>{source.title ? `${source.title} · ` : ""}{source.timestamp ?? clock(source.offset)}</button>)}</div>}
         <div className="sheet-buttons"><button className="glass-button" onClick={() => void backend.copyText(draft).then(() => setMessage("Copied.")).catch((reason) => setError(String(reason)))}><Copy size={14} />Copy</button><button className="glass-button" disabled={busy} onClick={save}><FileDown size={14} />Save result…</button></div></>}
       </div>

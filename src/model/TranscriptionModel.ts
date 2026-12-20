@@ -87,6 +87,7 @@ export class TranscriptionModel {
   source: TranscriptSource = { kind: "live" };
   /** Where the transcript is saved; auto-save keeps writing to this file. */
   savedPath: string | null = null;
+  lastRecordedAudioPath: string | null = null;
   hasUnsavedChanges = false;
   private startDate = Date.now();
   private nextSegmentID = 1;
@@ -131,6 +132,7 @@ export class TranscriptionModel {
   /** Whether the selected Whisper model is on this PC. */
   isWhisperModelDownloaded = false;
   gpuSupported = false;
+  private whisperRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   // MARK: yt-dlp
   /** The yt-dlp imports use; null if none was found (or while `isCheckingYTDLP` on first launch). */
@@ -138,6 +140,7 @@ export class TranscriptionModel {
   isCheckingYTDLP = false;
   ytDLPInstallCommand = "winget install yt-dlp.yt-dlp";
   private ytDLPCheck = 0;
+  private lastYTDLPCheckAt = 0;
   private ytDLPTimer: ReturnType<typeof setTimeout> | null = null;
 
   // MARK: Narrator mode
@@ -200,8 +203,10 @@ export class TranscriptionModel {
       if (action === "downloadWhisperModel") this.downloadWhisperModel();
       if (action === "refreshYTDLP") this.refreshYTDLP();
     });
-    // Pick up yt-dlp updates installed while the app was in the background.
-    window.addEventListener("focus", () => this.refreshYTDLP());
+    // Pick up yt-dlp updates installed while the app was in the background (throttled to avoid focus storms).
+    window.addEventListener("focus", () => {
+      if (this.isIdle && Date.now() - this.lastYTDLPCheckAt >= 30_000) this.refreshYTDLP();
+    });
     this.changed();
   }
 
@@ -243,7 +248,8 @@ export class TranscriptionModel {
       case "ytDLPPath": this.refreshYTDLP(600); break;
       case "subtitleStyle": this.rebuildSubtitles(); break;
       case "appearance": applyAppearance(value as Settings["appearance"]); break;
-      case "whisperModel": case "whisperCustomRepo": case "whisperCustomFile": case "acceleration": this.refreshWhisperModel(); break;
+      case "whisperModel": case "acceleration": this.refreshWhisperModel(); break;
+      case "whisperCustomRepo": case "whisperCustomFile": this.refreshWhisperModel(500); break;
     }
     this.changed();
   }
@@ -331,22 +337,30 @@ export class TranscriptionModel {
     return (WHISPER_MODELS.find((m) => m.id === this.settings.whisperModel) ?? WHISPER_MODELS[0]).title;
   }
 
-  refreshWhisperModel() {
-    const source = this.whisperModelSource;
-    const acceleration = this.settings.acceleration;
-    if (!source) {
-      this.isWhisperModelDownloaded = false;
-      this.changed();
-      return;
+  refreshWhisperModel(delay = 0) {
+    if (this.whisperRefreshTimer) {
+      clearTimeout(this.whisperRefreshTimer);
+      this.whisperRefreshTimer = null;
     }
-    void backend.whisperStatus(source, acceleration).then(({ downloaded, gpuSupported }) => {
-      if (JSON.stringify(source) !== JSON.stringify(this.whisperModelSource) || acceleration !== this.settings.acceleration) return;
-      this.isWhisperModelDownloaded = downloaded;
-      this.gpuSupported = gpuSupported;
-      this.changed();
-      // Load the model in the background so Start doesn't have to wait for it.
-      if (downloaded) void backend.preloadWhisper(source, acceleration).catch(() => {});
-    });
+    const run = () => {
+      const source = this.whisperModelSource;
+      const acceleration = this.settings.acceleration;
+      if (!source) {
+        this.isWhisperModelDownloaded = false;
+        this.changed();
+        return;
+      }
+      void backend.whisperStatus(source, acceleration).then(({ downloaded, gpuSupported }) => {
+        if (JSON.stringify(source) !== JSON.stringify(this.whisperModelSource) || acceleration !== this.settings.acceleration) return;
+        this.isWhisperModelDownloaded = downloaded;
+        this.gpuSupported = gpuSupported;
+        this.changed();
+        // Load the model in the background so Start doesn't have to wait for it.
+        if (downloaded) void backend.preloadWhisper(source, acceleration).catch(() => {});
+      });
+    };
+    if (delay > 0) this.whisperRefreshTimer = setTimeout(run, delay);
+    else run();
   }
 
   /** Downloads the selected Whisper model from Hugging Face. Transcription itself never leaves this PC. */
@@ -397,6 +411,7 @@ export class TranscriptionModel {
     if (this.ytDLPTimer) clearTimeout(this.ytDLPTimer);
     const check = ++this.ytDLPCheck;
     this.ytDLPTimer = setTimeout(async () => {
+      this.lastYTDLPCheckAt = Date.now();
       this.isCheckingYTDLP = true;
       this.changed();
       const tool = await backend.findYTDLP(this.settings.ytDLPPath);
@@ -427,10 +442,11 @@ export class TranscriptionModel {
     if (!this.isIdle) return;
     this.errorMessage = null;
     this.changed();
+    await backend.resetCancel();
     try {
       await this.prepareWhisper();
     } catch (error) {
-      this.errorMessage = String(error);
+      if (!isCancellation(error)) this.errorMessage = String(error);
       this.changed();
       return;
     }
@@ -448,12 +464,17 @@ export class TranscriptionModel {
         this.append([{ id: this.nextSegmentID++, offset: (Date.now() - this.startDate) / 1000, text }]);
       }),
       backend.listen<number>("live-level", (level) => this.updateLevel(level)),
+      backend.listen<string>("live-error", (message) => {
+        this.errorMessage = message;
+        this.changed();
+      }),
     ]);
     try {
       const recordPath = this.settings.recordAudio
         ? await backend.uniquePath(this.saveFolder, TranscriptionModel.fileName(this.title), "wav")
         : null;
       await backend.startLive({ source: this.settings.audioSource, ...this.recognitionOptions, recordPath });
+      if (recordPath) this.lastRecordedAudioPath = recordPath;
       this.lastSoundAt = Date.now();
       this.silentTooLong = false;
       this.isRunning = true;
@@ -517,6 +538,7 @@ export class TranscriptionModel {
     this.titleChosen = false;
     this.source = { kind: "live" };
     this.savedPath = null;
+    this.lastRecordedAudioPath = null;
     this.hasUnsavedChanges = false;
     this.lastAutosaveError = null;
     this.startDate = Date.now();
@@ -604,8 +626,8 @@ export class TranscriptionModel {
     const count = this.segments.length === 1 ? "1 segment" : `${this.segments.length} segments`;
     if (this.segments.length === 0) return "Transcribed on this PC";
     if (this.hasUnsavedChanges) return `${count} · Not saved`;
-    if (this.source.kind === "text") return `${count} · Opened from ${lastPathComponent(this.source.path)}`;
     if (this.savedPath) return `${count} · Saved to ${lastPathComponent(this.savedPath)}`;
+    if (this.source.kind === "text") return `${count} · Opened from ${lastPathComponent(this.source.path)}`;
     return count;
   }
 
@@ -657,17 +679,20 @@ export class TranscriptionModel {
     const folder = this.savedPath ? parentFolder(this.savedPath) : this.saveFolder;
     const path = await backend.saveDialog({ defaultPath: `${folder}\\${name}`, filters: [{ name: "Text", extensions: ["txt"] }] });
     if (!path) return false;
-    try {
-      await backend.writeText(path, this.transcriptText(false));
-      this.savedPath = path;
-      this.hasUnsavedChanges = false;
-      this.changed();
-      return true;
-    } catch (error) {
-      this.errorMessage = `Could not save transcript: ${error}`;
-      this.changed();
-      return false;
-    }
+    return this.serialized(async () => {
+      try {
+        await backend.writeText(path, this.transcriptText(false));
+        this.savedPath = path;
+        this.hasUnsavedChanges = false;
+        this.libraryVersion++;
+        this.changed();
+        return true;
+      } catch (error) {
+        this.errorMessage = `Could not save transcript: ${error}`;
+        this.changed();
+        return false;
+      }
+    });
   };
 
   revealInExplorer = () => {
@@ -935,7 +960,7 @@ export class TranscriptionModel {
       this.append([{ id: this.nextSegmentID++, offset: passage.start, text: passage.text }]));
     const unlisteners = await Promise.all([
       backend.listen<number | null>("file-progress", (progress) => {
-        if (this.activity && progress !== null) {
+        if (this.activity) {
           this.activity = { ...this.activity, progress };
           this.changed();
         }

@@ -70,6 +70,19 @@ jobs:
         run: cargo test --features vulkan
         working-directory: src-tauri
 
+      - name: Speaker diarization worker tests
+        shell: pwsh
+        run: |
+          python -m venv $env:RUNNER_TEMP\diarize-test-venv
+          & "$env:RUNNER_TEMP\diarize-test-venv\Scripts\pip.exe" install numpy soundfile
+          & "$env:RUNNER_TEMP\diarize-test-venv\Scripts\python.exe" -m unittest discover -s scripts -p "test_*.py"
+
+      - name: UI and model regression tests
+        shell: pwsh
+        run: |
+          npx playwright install chromium
+          npm run test:ui
+
       # PowerShell, not bash: in bash, Git's /usr/bin/link would shadow MSVC's link.exe.
       - name: Build installers
         shell: pwsh

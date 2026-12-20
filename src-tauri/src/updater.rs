@@ -46,6 +46,18 @@ fn no_release(current: &str) -> UpdateCheckResult {
     }
 }
 
+fn encode_tag(tag: &str) -> String {
+    let mut encoded = String::with_capacity(tag.len());
+    for byte in tag.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    encoded
+}
+
 fn release_result(current: &str, release: GitHubRelease) -> Result<UpdateCheckResult, String> {
     if release.draft || release.prerelease {
         return Ok(no_release(current));
@@ -64,7 +76,7 @@ fn release_result(current: &str, release: GitHubRelease) -> Result<UpdateCheckRe
         update_available: latest_numbers > current_numbers || (latest_numbers == current_numbers && current_prerelease),
         // Construct a trusted repository URL instead of opening arbitrary release metadata.
         // This page offers both CPU and GPU installers, avoiding a change of build variant.
-        release_url: format!("{RELEASES_URL}/tag/{tag}"),
+        release_url: format!("{RELEASES_URL}/tag/{}", encode_tag(tag)),
         published_at: release.published_at.map(|value| value.chars().take(128).collect()),
         release_found: true,
     })
@@ -139,5 +151,7 @@ mod tests {
         let result = release_result("1.3.0", release("v1.4.0")).unwrap();
         assert_eq!(result.release_url, "https://github.com/duck28/transcriber-for-windows/releases/tag/v1.4.0");
         assert_eq!(result.latest_version, "1.4.0");
+        let build_meta = release_result("1.3.0", release("v1.4.0+build.1")).unwrap();
+        assert_eq!(build_meta.release_url, "https://github.com/duck28/transcriber-for-windows/releases/tag/v1.4.0%2Bbuild.1");
     }
 }
